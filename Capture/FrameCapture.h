@@ -426,11 +426,6 @@ private:
 
         int consecutiveDxgiRecoveries = 0;
 
-        // Calculate keyframe interval (every 1 second to match encoder GOP)
-        const uint32_t keyframeInterval = m_targetFPS > 0 ? m_targetFPS : 60;
-        ComPtr<ID3D11Texture2D> lastDesktopTexture;
-        D3D11_TEXTURE2D_DESC lastDesc = {};
-
         while (m_running) {
             auto now = std::chrono::steady_clock::now();
             if (now < nextFrameTime) {

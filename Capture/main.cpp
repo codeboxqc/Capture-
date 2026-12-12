@@ -275,9 +275,15 @@ void SetupModernDarkRedTheme() {
     // Tabs
     colors[ImGuiCol_Tab] = ImVec4(0.15f, 0.05f, 0.05f, 1.00f);
     colors[ImGuiCol_TabHovered] = redPrimary;
+#if defined(IMGUI_VERSION_NUM) && IMGUI_VERSION_NUM >= 19090
+    colors[ImGuiCol_TabSelected] = redPrimary;
+    colors[ImGuiCol_TabDimmed] = ImVec4(0.12f, 0.04f, 0.04f, 1.00f);
+    colors[ImGuiCol_TabDimmedSelected] = redDark;
+#else
     colors[ImGuiCol_TabActive] = redPrimary;
     colors[ImGuiCol_TabUnfocused] = ImVec4(0.12f, 0.04f, 0.04f, 1.00f);
     colors[ImGuiCol_TabUnfocusedActive] = redDark;
+#endif
 
     // Title bar
     colors[ImGuiCol_TitleBg] = bgDark;
@@ -1119,33 +1125,6 @@ private:
                     if (ImGui::IsItemHovered()) {
                         ImGui::SetTooltip("* Auto automatically selects the fastest compatible capture method\n  and falls back seamlessly on hybrid laptops, VMs, or restricted desktops.");
                     }
-
-                    ImGui::Spacing();
-                    ImGui::Separator();
-                    ImGui::Spacing();
-
-                    // Camera Options
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
-                    ImGui::Text("CAMERA STREAM (IP / URL)");
-                    ImGui::PopStyleColor();
-                    ImGui::Spacing();
-
-                    static char cameraUrl[256] = "";
-                    static bool initCameraUrl = true;
-                    if (initCameraUrl) {
-                        strncpy_s(cameraUrl, g_settings.cameraUrl.c_str(), sizeof(cameraUrl) - 1);
-                        initCameraUrl = false;
-                    }
-
-                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-                    if (ImGui::InputTextWithHint("##CameraUrl", "rtsp://admin:12345@192.168.1.100:554/stream", cameraUrl, IM_ARRAYSIZE(cameraUrl))) {
-                        g_settings.cameraUrl = cameraUrl;
-                    }
-                    
-                    ImGui::Spacing();
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
-                    ImGui::TextWrapped("If URL is provided, it overrides USB/Display capture modes.");
-                    ImGui::PopStyleColor();
 
                     ImGui::Spacing();
                     ImGui::Separator();

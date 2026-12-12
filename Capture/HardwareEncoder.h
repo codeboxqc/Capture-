@@ -112,9 +112,6 @@ public:
             spdlog::warn("Frame texture is null");
             return false;
         }
-        else {
-            avFrame->pict_type = AV_PICTURE_TYPE_NONE;  // Let encoder decide
-        }
 
         if (!EncodeSingleFrameInternal(frame, outPackets)) {
             // If a hardware/MFT encoder accepted avcodec_open2 but failed on the first live frame
