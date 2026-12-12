@@ -14,17 +14,18 @@
 // Simple USB Frame structure
 struct USBFrame {
     ComPtr<ID3D11Texture2D> texture;
-    uint64_t timestamp;
-    uint32_t frameIndex;
+    uint64_t timestamp = 0;
+    uint32_t frameIndex = 0;
+    bool isKeyframe = false;
 };
 
 // Simplified USB Capture Device Info
 struct USBCaptureDevice {
     std::string name;
-    int index;
-    uint32_t width;
-    uint32_t height;
-    uint32_t fps;
+    int index = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t fps = 0;
 };
 
 class SimpleUSBCapture {
@@ -34,8 +35,20 @@ public:
         , m_frameCount(0)
         , m_width(0)
         , m_height(0)
+        , m_fps(30)
         , m_comInitialized(false)
         , m_mfInitialized(false)
+        , m_anchorMfTime(0)
+        , m_anchorQpcUs(0)
+        , m_clockAnchored(false)
+        , m_lastDeviceTimestamp(0)
+        , m_lastValidTimestamp(0)
+        , m_bufferSize(8)
+        , m_bytesPerPixel(4)
+        , m_isYUY2(false)
+        , m_isNV12(false)
+        , m_noSignalCount(0)
+        , m_hasSignal(false)
     {
     }
 
@@ -44,406 +57,12 @@ public:
         Shutdown();
     }
 
-    /*
-    # Simple USB Capture - Usage Guide
-
-## Overview
-
-This is a simplified, production-ready USB capture implementation based on best practices. It's designed to be:
-- **Simple**: Clean API with minimal complexity
-- **Robust**: Proper error handling and resource management
-- **Fast**: Zero-copy D3D11 texture output
-- **Safe**: Thread-safe with proper cleanup
-
-## Quick Start
-
-### 1. List Available Devices
-
-```cpp
-#include "SimpleUSBCapture.h"
-
-// Static method - lists all USB capture devices
-auto devices = SimpleUSBCapture::EnumerateDevices();
-
-for (const auto& dev : devices) {
-    spdlog::info("Device {}: {} ({}x{}@{}fps)", 
-        dev.index, dev.name, dev.width, dev.height, dev.fps);
-}
-```
-
-### 2. Initialize and Capture
-
-```cpp
-// Create D3D11 device (or use existing one)
-ComPtr<ID3D11Device> device;
-D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, 
-                  nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr);
-
-// Create capture instance
-SimpleUSBCapture capture;
-
-// Initialize with device index (0 = first device)
-if (!capture.Initialize(0, device)) {
-    spdlog::error("Failed to initialize USB capture");
-    return;
-}
-
-// Start capturing with 16-frame buffer
-if (!capture.Start(16)) {
-    spdlog::error("Failed to start capture");
-    return;
-}
-
-// Capture loop
-USBFrame frame;
-while (capture.GetFrame(frame, 100)) {  // 100ms timeout
-    // frame.texture is a ID3D11Texture2D ready to use
-    // frame.timestamp is in microseconds
-    // frame.frameIndex is sequential
-    
-    ProcessFrame(frame.texture);
-}
-
-// Stop (also happens automatically in destructor)
-capture.Stop();
-```
-
-## Integration with Your Recording Engine
-
-### Replace Your USB Capture
-
-```cpp
-// In your RecordingPipeline or main recording code:
-
-// OLD:
-// USBCapture usbCapture;
-// usbCapture.Initialize(deviceIndex, d3d11Device, d3d11Context);
-
-// NEW:
-SimpleUSBCapture usbCapture;
-usbCapture.Initialize(deviceIndex, d3d11Device);  // Simpler API
-
-// Rest is the same:
-usbCapture.Start(32);
-
-USBFrame frame;
-while (usbCapture.GetFrame(frame, 100)) {
-    // Encode frame.texture
-    EncodeFrame(frame);
-}
-
-usbCapture.Stop();
-```
-
-### With Your Hardware Encoder
-
-```cpp
-SimpleUSBCapture capture;
-HardwareEncoder encoder;
-
-// Initialize both
-capture.Initialize(0, m_d3d11Device);
-encoder.Initialize(gpuInfo, settings, m_d3d11Device, m_d3d11Context);
-
-// Start capture
-capture.Start(32);
-
-// Capture and encode loop
-USBFrame usbFrame;
-while (capture.GetFrame(usbFrame, 100)) {
-    // Convert to your CapturedFrame format
-    CapturedFrame capturedFrame;
-    capturedFrame.texture = usbFrame.texture;
-    capturedFrame.timestamp = usbFrame.timestamp;
-    capturedFrame.frameIndex = usbFrame.frameIndex;
-    capturedFrame.isKeyframe = (usbFrame.frameIndex % 60 == 0);
-    
-    // Encode
-    std::vector<EncodedPacket> packets;
-    if (encoder.EncodeFrame(capturedFrame, packets)) {
-        // Write packets to disk
-        for (auto& packet : packets) {
-            WritePacket(packet);
-        }
-    }
-}
-```
-
-## API Reference
-
-### Static Methods
-
-```cpp
-// List all available USB capture devices
-static std::vector<USBCaptureDevice> EnumerateDevices();
-```
-
-### Instance Methods
-
-```cpp
-// Initialize with device index and D3D11 device
-bool Initialize(int deviceIndex, ComPtr<ID3D11Device> d3d11Device);
-
-// Start capture with specified buffer size
-bool Start(uint32_t bufferSize = 16);
-
-// Stop capture
-void Stop();
-
-// Get next frame (blocking with timeout)
-bool GetFrame(USBFrame& frame, uint32_t timeoutMs = 100);
-
-// Get current resolution
-uint32_t GetWidth() const;
-uint32_t GetHeight() const;
-
-// Check if currently capturing
-bool IsRunning() const;
-```
-
-### Structures
-
-```cpp
-struct USBCaptureDevice {
-    std::string name;      // Device friendly name
-    int index;             // Device index for Initialize()
-    uint32_t width;        // Native width
-    uint32_t height;       // Native height
-    uint32_t fps;          // Native framerate
-};
-
-struct USBFrame {
-    ComPtr<ID3D11Texture2D> texture;  // D3D11 texture (BGRA format)
-    uint64_t timestamp;                // Microseconds
-    uint32_t frameIndex;               // Sequential frame number
-};
-```
-
-## Key Differences from Original
-
-| Feature | Original | Simple Version |
-|---------|----------|----------------|
-| Context parameter | Required | Auto-retrieved from device |
-| Format handling | Manual fallback | Automatic RGB32 with fallback |
-| Error recovery | Partial | Full with detailed logging |
-| Device enumeration | None | Built-in EnumerateDevices() |
-| Buffer validation | Basic | Complete size checking |
-| Thread safety | Good | Enhanced with proper cleanup |
-| Resource cleanup | Manual tracking | Automatic with flags |
-
-## Common Usage Patterns
-
-### Pattern 1: Device Selection UI
-
-```cpp
-// Get list of devices for UI
-auto devices = SimpleUSBCapture::EnumerateDevices();
-
-if (devices.empty()) {
-    ShowError("No USB capture devices found");
-    return;
-}
-
-// Show in dropdown/list
-for (size_t i = 0; i < devices.size(); i++) {
-    std::string label = devices[i].name + 
-        " (" + std::to_string(devices[i].width) + "x" + 
-        std::to_string(devices[i].height) + ")";
-    AddToDeviceList(label, i);
-}
-
-// When user selects:
-int selectedIndex = GetSelectedDeviceIndex();
-capture.Initialize(selectedIndex, device);
-```
-
-### Pattern 2: Auto-select Best Device
-
-```cpp
-auto devices = SimpleUSBCapture::EnumerateDevices();
-
-// Find highest resolution device
-int bestIndex = 0;
-uint32_t maxPixels = 0;
-
-for (const auto& dev : devices) {
-    uint32_t pixels = dev.width * dev.height;
-    if (pixels > maxPixels) {
-        maxPixels = pixels;
-        bestIndex = dev.index;
-    }
-}
-
-spdlog::info("Auto-selected: {}", devices[bestIndex].name);
-capture.Initialize(bestIndex, device);
-```
-
-### Pattern 3: Reconnect on Error
-
-```cpp
-bool captureActive = true;
-
-while (applicationRunning) {
-    SimpleUSBCapture capture;
-    
-    if (!capture.Initialize(deviceIndex, device)) {
-        spdlog::error("Failed to open device, retrying in 5s...");
-        std::this_thread::sleep_for(std::chrono::seconds(5));
-        continue;
-    }
-    
-    capture.Start(32);
-    
-    USBFrame frame;
-    while (captureActive && capture.GetFrame(frame, 1000)) {
-        ProcessFrame(frame);
-    }
-    
-    spdlog::warn("Capture stopped, reconnecting...");
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-}
-```
-
-## Performance Tips
-
-1. **Buffer Size**: 
-   - 16 frames = ~500ms at 30fps (good for realtime)
-   - 32 frames = ~1s at 30fps (better for burst handling)
-   - 64+ frames = Use for high-latency encoding
-
-2. **Timeout**:
-   - 100ms = Responsive for realtime
-   - 1000ms = More tolerant of device delays
-   - 0ms = Non-blocking (check immediately)
-
-3. **Thread Priority**:
-   The capture thread runs at normal priority. To elevate:
-   ```cpp
-   // After Start():
-   // The thread is already created, you can't change priority externally
-   // Priority is set inside the class (see implementation)
-   ```
-
-## Troubleshooting
-
-### Device Not Found
-```
-Error: No USB capture devices found
-```
-**Solutions**:
-- Check device is plugged in
-- Check Device Manager (Windows)
-- Close other apps using the device (OBS, Zoom, etc.)
-- Try different USB port
-- Reinstall device drivers
-
-### Format Not Supported
-```
-Warning: RGB32 not supported, using default format
-```
-**Solutions**:
-- This is usually OK, capture will work with device's native format
-- Check device supports video capture (not just audio)
-- Update device firmware
-
-### Buffer Size Mismatch
-```
-Warning: Buffer size mismatch: 2073600 < 8294400
-```
-**Solutions**:
-- Device resolution may have changed
-- Re-enumerate devices to get actual resolution
-- Call Initialize() again
-
-### Stream Error
-```
-Error: Stream error
-```
-**Solutions**:
-- Device was unplugged
-- Device crashed/froze
-- USB bandwidth exceeded
-- Try lower resolution or framerate
-
-## Migration Checklist
-
-To replace your current USBCapture with SimpleUSBCapture:
-
-- [ ] Replace `#include "usbcapture.h"` with `#include "SimpleUSBCapture.h"`
-- [ ] Change `USBCapture` to `SimpleUSBCapture`
-- [ ] Remove `d3d11Context` parameter from `Initialize()`
-- [ ] Update `GetNextFrame()` calls to `GetFrame()`
-- [ ] Add device enumeration UI using `EnumerateDevices()`
-- [ ] Test with your capture device
-- [ ] Verify resolution and framerate
-- [ ] Check logs for any warnings
-
-## Example: Complete Recording App
-
-```cpp
-#include "SimpleUSBCapture.h"
-#include "HardwareEncoder.h"
-#include "DiskWriter.h"
-
-int main() {
-    // Setup logging
-    spdlog::set_level(spdlog::level::info);
-    
-    // List devices
-    auto devices = SimpleUSBCapture::EnumerateDevices();
-    if (devices.empty()) {
-        spdlog::error("No devices found");
-        return 1;
-    }
-    
-    // Create D3D11 device
-    ComPtr<ID3D11Device> device;
-    D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-                      nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr);
-    
-    // Initialize capture
-    SimpleUSBCapture capture;
-    if (!capture.Initialize(0, device)) {
-        spdlog::error("Failed to initialize");
-        return 1;
-    }
-    
-    spdlog::info("Capturing at {}x{}", capture.GetWidth(), capture.GetHeight());
-    
-    // Start capture
-    capture.Start(32);
-    
-    // Capture for 10 seconds
-    auto startTime = std::chrono::steady_clock::now();
-    USBFrame frame;
-    uint32_t frameCount = 0;
-    
-    while (capture.GetFrame(frame, 100)) {
-        frameCount++;
-        
-        // Process frame here
-        // ...
-        
-        auto elapsed = std::chrono::steady_clock::now() - startTime;
-        if (elapsed > std::chrono::seconds(10)) {
-            break;
-        }
-    }
-    
-    capture.Stop();
-    
-    spdlog::info("Captured {} frames", frameCount);
-    return 0;
-}
-```*/
-
     // ========== PUBLIC API ==========
 
     // List all available USB capture devices
     static std::vector<USBCaptureDevice> EnumerateDevices() {
         std::vector<USBCaptureDevice> devices;
 
-        // Initialize COM for enumeration
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         bool needsUninit = SUCCEEDED(hr);
 
@@ -453,7 +72,6 @@ int main() {
             return devices;
         }
 
-        // Create enumeration attributes
         ComPtr<IMFAttributes> attributes;
         hr = MFCreateAttributes(&attributes, 1);
         if (SUCCEEDED(hr)) {
@@ -462,7 +80,6 @@ int main() {
                 MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID
             );
 
-            // Enumerate
             IMFActivate** activateArray = nullptr;
             UINT32 count = 0;
             hr = MFEnumDeviceSources(attributes.Get(), &activateArray, &count);
@@ -472,37 +89,51 @@ int main() {
                     USBCaptureDevice device;
                     device.index = i;
 
-                    // Get friendly name
                     WCHAR* name = nullptr;
                     UINT32 nameLen = 0;
                     if (SUCCEEDED(activateArray[i]->GetAllocatedString(
-                        MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, &nameLen))) {
+                        MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, &nameLen)) && name) {
 
                         int size = WideCharToMultiByte(CP_UTF8, 0, name, -1, nullptr, 0, nullptr, nullptr);
-                        device.name.resize(size - 1);
-                        WideCharToMultiByte(CP_UTF8, 0, name, -1, &device.name[0], size, nullptr, nullptr);
+                        if (size > 0) {
+                            device.name.resize(size - 1);
+                            WideCharToMultiByte(CP_UTF8, 0, name, -1, &device.name[0], size, nullptr, nullptr);
+                        }
                         CoTaskMemFree(name);
                     }
 
-                    // Try to get resolution (this requires activating the device)
                     ComPtr<IMFMediaSource> source;
                     if (SUCCEEDED(activateArray[i]->ActivateObject(IID_PPV_ARGS(&source)))) {
                         ComPtr<IMFSourceReader> reader;
                         if (SUCCEEDED(MFCreateSourceReaderFromMediaSource(source.Get(), nullptr, &reader))) {
+                            // Find best resolution
+                            UINT32 bestWidth = 0, bestHeight = 0;
+                            UINT32 bestFps = 0;
+                            DWORD streamIndex = 0;
                             ComPtr<IMFMediaType> mediaType;
-                            if (SUCCEEDED(reader->GetNativeMediaType(
-                                MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &mediaType))) {
-
+                            
+                            while (SUCCEEDED(reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, streamIndex, &mediaType))) {
                                 UINT32 width = 0, height = 0;
                                 MFGetAttributeSize(mediaType.Get(), MF_MT_FRAME_SIZE, &width, &height);
-                                device.width = width;
-                                device.height = height;
 
-                                // Get framerate
                                 UINT32 fpsNum = 0, fpsDen = 1;
                                 MFGetAttributeRatio(mediaType.Get(), MF_MT_FRAME_RATE, &fpsNum, &fpsDen);
-                                device.fps = fpsDen > 0 ? fpsNum / fpsDen : 30;
+                                UINT32 fps = (fpsDen > 0) ? (fpsNum / fpsDen) : 0;
+                                
+                                if (width * height > bestWidth * bestHeight || 
+                                    (width * height == bestWidth * bestHeight && fps > bestFps)) {
+                                    bestWidth = width;
+                                    bestHeight = height;
+                                    bestFps = fps;
+                                }
+                                
+                                mediaType.Reset();
+                                streamIndex++;
                             }
+                            
+                            device.width = bestWidth;
+                            device.height = bestHeight;
+                            device.fps = bestFps > 0 ? bestFps : 30;
                         }
                         source->Shutdown();
                     }
@@ -520,27 +151,25 @@ int main() {
         return devices;
     }
 
-    // Initialize with specific device
+    // Initialize with device index and D3D11 device
     bool Initialize(int deviceIndex, ComPtr<ID3D11Device> d3d11Device) {
         if (!d3d11Device) {
-            spdlog::error("SimpleUSBCapture: NULL D3D11 device");
+            spdlog::error("D3D11 device is null");
             return false;
         }
 
         m_d3d11Device = d3d11Device;
         m_d3d11Device->GetImmediateContext(&m_d3d11Context);
 
-        // Initialize COM
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (SUCCEEDED(hr)) {
             m_comInitialized = true;
         }
-        else if (hr != RPC_E_CHANGED_MODE) {
+        else if (hr != RPC_E_CHANGED_MODE && hr != S_FALSE) {
             spdlog::error("COM init failed: 0x{:08X}", static_cast<uint32_t>(hr));
             return false;
         }
 
-        // Initialize Media Foundation
         hr = MFStartup(MF_VERSION);
         if (FAILED(hr)) {
             spdlog::error("MFStartup failed: 0x{:08X}", static_cast<uint32_t>(hr));
@@ -549,7 +178,6 @@ int main() {
         }
         m_mfInitialized = true;
 
-        // Create attributes
         ComPtr<IMFAttributes> attributes;
         hr = MFCreateAttributes(&attributes, 1);
         if (FAILED(hr)) {
@@ -563,7 +191,6 @@ int main() {
             MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID
         );
 
-        // Enumerate devices
         IMFActivate** activateArray = nullptr;
         UINT32 count = 0;
         hr = MFEnumDeviceSources(attributes.Get(), &activateArray, &count);
@@ -575,7 +202,11 @@ int main() {
 
         spdlog::info("Found {} USB capture device(s)", count);
 
-        // Validate device index
+        if ((deviceIndex < 0 || deviceIndex >= (int)count) && count == 1) {
+            spdlog::warn("USB device index {} out of range; using the only available device (0)", deviceIndex);
+            deviceIndex = 0;
+        }
+
         if (deviceIndex < 0 || deviceIndex >= (int)count) {
             spdlog::error("Invalid device index: {}", deviceIndex);
             for (UINT32 i = 0; i < count; i++) activateArray[i]->Release();
@@ -584,21 +215,21 @@ int main() {
             return false;
         }
 
-        // Activate selected device
         hr = activateArray[deviceIndex]->ActivateObject(IID_PPV_ARGS(&m_mediaSource));
 
-        // Log device name
         WCHAR* deviceName = nullptr;
+        UINT32 nameLen = 0;
         if (SUCCEEDED(activateArray[deviceIndex]->GetAllocatedString(
-            MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &deviceName, nullptr))) {
+            MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &deviceName, &nameLen)) && deviceName) {
             int size = WideCharToMultiByte(CP_UTF8, 0, deviceName, -1, nullptr, 0, nullptr, nullptr);
-            std::string name(size - 1, 0);
-            WideCharToMultiByte(CP_UTF8, 0, deviceName, -1, &name[0], size, nullptr, nullptr);
-            spdlog::info("Opening USB device: {}", name);
+            if (size > 0) {
+                std::string name(size - 1, 0);
+                WideCharToMultiByte(CP_UTF8, 0, deviceName, -1, &name[0], size, nullptr, nullptr);
+                spdlog::info("Opening USB device: {}", name);
+            }
             CoTaskMemFree(deviceName);
         }
 
-        // Cleanup activate array
         for (UINT32 i = 0; i < count; i++) activateArray[i]->Release();
         CoTaskMemFree(activateArray);
 
@@ -608,11 +239,13 @@ int main() {
             return false;
         }
 
-        // Create source reader
+        // Create source reader with LOW LATENCY and VIDEO PROCESSING (for format conversion)
         ComPtr<IMFAttributes> readerAttrs;
-        MFCreateAttributes(&readerAttrs, 2);
-        if (readerAttrs) {
+        hr = MFCreateAttributes(&readerAttrs, 3);
+        if (SUCCEEDED(hr)) {
+            readerAttrs->SetUINT32(MF_LOW_LATENCY, TRUE);
             readerAttrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+            // Enable video processing to allow format conversion
             readerAttrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
         }
 
@@ -628,12 +261,55 @@ int main() {
             return false;
         }
 
-        // Configure output format (RGB32 for easy D3D11 interop)
+        // Find best native format for recording quality
+        DWORD bestStreamIndex = 0;
+        UINT32 bestWidth = 0, bestHeight = 0;
+        UINT32 bestFps = 0;
+        DWORD streamIndex = 0;
+        ComPtr<IMFMediaType> testType;
+        
+        while (SUCCEEDED(m_sourceReader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, streamIndex, &testType))) {
+            UINT32 width = 0, height = 0;
+            MFGetAttributeSize(testType.Get(), MF_MT_FRAME_SIZE, &width, &height);
+
+            UINT32 fpsNum = 0, fpsDen = 1;
+            MFGetAttributeRatio(testType.Get(), MF_MT_FRAME_RATE, &fpsNum, &fpsDen);
+            UINT32 fps = (fpsDen > 0) ? (fpsNum / fpsDen) : 0;
+            
+            // Prefer highest resolution, then highest framerate
+            if (width * height > bestWidth * bestHeight || 
+                (width * height == bestWidth * bestHeight && fps > bestFps)) {
+                bestWidth = width;
+                bestHeight = height;
+                bestFps = fps;
+                bestStreamIndex = streamIndex;
+            }
+            
+            testType.Reset();
+            streamIndex++;
+        }
+        
+        if (bestWidth > 0 && bestHeight > 0) {
+            spdlog::info("Selecting best stream index {}: {}x{} @ {}fps", bestStreamIndex, bestWidth, bestHeight, bestFps);
+            
+            // Re-get the best type to configure
+            ComPtr<IMFMediaType> bestNativeType;
+            if (SUCCEEDED(m_sourceReader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, bestStreamIndex, &bestNativeType))) {
+                // Set the current media type to the best one we found first to configure resolution
+                m_sourceReader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, bestNativeType.Get());
+            }
+        }
+
+        // Try to set RGB32 output format (MF will convert if possible) while maintaining best resolution
         ComPtr<IMFMediaType> mediaType;
         hr = MFCreateMediaType(&mediaType);
         if (SUCCEEDED(hr)) {
             mediaType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             mediaType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+            
+            if (bestWidth > 0 && bestHeight > 0) {
+                MFSetAttributeSize(mediaType.Get(), MF_MT_FRAME_SIZE, bestWidth, bestHeight);
+            }
 
             hr = m_sourceReader->SetCurrentMediaType(
                 MF_SOURCE_READER_FIRST_VIDEO_STREAM,
@@ -642,24 +318,61 @@ int main() {
             );
 
             if (FAILED(hr)) {
-                spdlog::warn("RGB32 not supported, using default format");
+                spdlog::warn("RGB32 not supported, trying NV12...");
+
+                // Try NV12
+                mediaType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+                hr = m_sourceReader->SetCurrentMediaType(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                    nullptr,
+                    mediaType.Get()
+                );
+
+                if (FAILED(hr)) {
+                    spdlog::warn("NV12 not supported, using native format");
+                }
             }
         }
 
-        // Get actual format
+        // Get actual output format
         ComPtr<IMFMediaType> currentType;
-        hr = m_sourceReader->GetCurrentMediaType(
-            MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-            &currentType
-        );
-
+        hr = m_sourceReader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &currentType);
         if (FAILED(hr)) {
-            spdlog::error("Failed to get media type");
+            spdlog::error("Failed to get current media type");
             Shutdown();
             return false;
         }
 
-        // Get resolution
+        GUID actualSubtype;
+        currentType->GetGUID(MF_MT_SUBTYPE, &actualSubtype);
+
+        if (actualSubtype == MFVideoFormat_RGB32) {
+            m_bytesPerPixel = 4;
+            m_isYUY2 = false;
+            m_isNV12 = false;
+            spdlog::info("Output format: RGB32 (4 bytes/pixel)");
+        }
+        else if (actualSubtype == MFVideoFormat_YUY2) {
+            m_bytesPerPixel = 2;
+            m_isYUY2 = true;
+            m_isNV12 = false;
+            spdlog::info("Output format: YUY2 (2 bytes/pixel) - will convert to BGRA");
+        }
+        else if (actualSubtype == MFVideoFormat_NV12) {
+            m_bytesPerPixel = 1;  // NV12 is 1.5 bytes per pixel on average
+            m_isYUY2 = false;
+            m_isNV12 = true;
+            spdlog::info("Output format: NV12 (1.5 bytes/pixel) - will convert to BGRA");
+        }
+        else {
+            // Unknown format, assume RGB32
+            m_bytesPerPixel = 4;
+            m_isYUY2 = false;
+            m_isNV12 = false;
+            spdlog::warn("Unknown format, assuming RGB32");
+        }
+
+        // Get resolution and frame rate
         UINT32 width = 0, height = 0;
         hr = MFGetAttributeSize(currentType.Get(), MF_MT_FRAME_SIZE, &width, &height);
         if (FAILED(hr) || width == 0 || height == 0) {
@@ -671,7 +384,11 @@ int main() {
         m_width = width;
         m_height = height;
 
-        spdlog::info("USB capture initialized: {}x{}", m_width, m_height);
+        UINT32 fpsNum = 0, fpsDen = 1;
+        MFGetAttributeRatio(currentType.Get(), MF_MT_FRAME_RATE, &fpsNum, &fpsDen);
+        m_fps = (fpsDen > 0) ? (fpsNum / fpsDen) : 30;
+
+        spdlog::info("USB capture initialized: {}x{} @ {}fps", m_width, m_height, m_fps);
         return true;
     }
 
@@ -682,9 +399,15 @@ int main() {
             return false;
         }
 
+        // Flush any old buffered frames before starting
+        m_sourceReader->Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+
         m_bufferSize = bufferSize;
         m_running = true;
+        m_noSignalCount = 0;
+        m_hasSignal = false;
         m_captureThread = std::thread(&SimpleUSBCapture::CaptureThreadFunc, this);
+        SetThreadPriority(m_captureThread.native_handle(), THREAD_PRIORITY_TIME_CRITICAL);
 
         return true;
     }
@@ -700,9 +423,17 @@ int main() {
             m_captureThread.join();
         }
 
-        // Clear buffer
-        std::lock_guard<std::mutex> lock(m_mutex);
-        while (!m_frameQueue.empty()) m_frameQueue.pop();
+        // Clear buffer and texture pool
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            while (!m_frameQueue.empty()) m_frameQueue.pop();
+        }
+        {
+            std::lock_guard<std::mutex> poolLock(m_poolMutex);
+            while (!m_texturePool.empty()) m_texturePool.pop();
+        }
+
+        spdlog::info("USB capture stopped. Total frames: {}", m_frameCount.load());
     }
 
     // Get next captured frame (blocking with timeout)
@@ -726,10 +457,23 @@ int main() {
         return true;
     }
 
+    // Return texture to pool for reuse
+    void ReturnTexture(ComPtr<ID3D11Texture2D> texture) {
+        if (!texture) return;
+
+        std::lock_guard<std::mutex> lock(m_poolMutex);
+        if (m_texturePool.size() < m_bufferSize * 2) {
+            m_texturePool.push(texture);
+        }
+    }
+
     // Get current resolution
     uint32_t GetWidth() const { return m_width; }
     uint32_t GetHeight() const { return m_height; }
+    uint32_t GetFPS() const { return m_fps; }
     bool IsRunning() const { return m_running; }
+    uint64_t GetFrameCount() const { return m_frameCount; }
+    bool HasSignal() const { return m_hasSignal; }
 
 private:
     // Cleanup all resources
@@ -758,9 +502,15 @@ private:
         m_d3d11Device.Reset();
     }
 
-    // Capture thread
+    // Capture thread with NO-SIGNAL TIMEOUT handling
     void CaptureThreadFunc() {
         spdlog::info("USB capture thread started");
+
+        // Track consecutive failures for no-signal detection
+        const int NO_SIGNAL_THRESHOLD = 60;  // ~1 second at 60fps
+        const int NO_SIGNAL_LOG_INTERVAL = 180;  // Log every ~3 seconds
+        int consecutiveEmpty = 0;
+        bool loggedNoSignal = false;
 
         while (m_running) {
             IMFSample* sample = nullptr;
@@ -776,17 +526,46 @@ private:
                 &sample
             );
 
-            // Handle errors
+            // Immediately capture QPC to anchor the MF timestamp
+            LARGE_INTEGER qpcFreq, qpcNow;
+            QueryPerformanceFrequency(&qpcFreq);
+            QueryPerformanceCounter(&qpcNow);
+            uint64_t qpcUs = (qpcNow.QuadPart * 1000000ULL) / static_cast<uint64_t>(qpcFreq.QuadPart);
+
+            // Check if we should stop
+            if (!m_running) break;
+
+            // Handle specific error codes
             if (FAILED(hr)) {
-                spdlog::warn("ReadSample failed: 0x{:08X}", static_cast<uint32_t>(hr));
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                // MF_E_HW_MFT_FAILED_START_STREAMING = 0xc00d4e85
+                if (hr == static_cast<HRESULT>(0xc00d4e85)) {
+                    spdlog::error("Hardware capture failed to start - device may be in use");
+                    break;
+                }
+
+                consecutiveEmpty++;
+                if (consecutiveEmpty >= NO_SIGNAL_THRESHOLD && !loggedNoSignal) {
+                    spdlog::warn("No signal detected from capture device (waiting for input...)");
+                    loggedNoSignal = true;
+                    m_hasSignal = false;
+                }
+
+                // Don't spam logs, but check periodically
+                if (consecutiveEmpty % NO_SIGNAL_LOG_INTERVAL == 0) {
+                    spdlog::debug("Still waiting for signal... ({}ms)", consecutiveEmpty * 16);
+                }
+
+                // Short sleep to avoid CPU spinning
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
                 continue;
             }
 
             // Handle stream flags
             if (streamFlags & MF_SOURCE_READERF_ERROR) {
-                spdlog::error("Stream error");
-                break;
+                spdlog::error("Stream error detected");
+                consecutiveEmpty++;
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                continue;
             }
 
             if (streamFlags & MF_SOURCE_READERF_ENDOFSTREAM) {
@@ -794,11 +573,37 @@ private:
                 break;
             }
 
+            // STREAMTICK means no data this frame (common with no signal)
             if (streamFlags & MF_SOURCE_READERF_STREAMTICK) {
-                continue; // No data
+                consecutiveEmpty++;
+                if (consecutiveEmpty >= NO_SIGNAL_THRESHOLD && !loggedNoSignal) {
+                    spdlog::warn("No signal - capture device not receiving input");
+                    loggedNoSignal = true;
+                    m_hasSignal = false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                continue;
             }
 
-            if (!sample) continue;
+            // No sample returned
+            if (!sample) {
+                consecutiveEmpty++;
+                if (consecutiveEmpty >= NO_SIGNAL_THRESHOLD && !loggedNoSignal) {
+                    spdlog::warn("No signal - no frames from capture device");
+                    loggedNoSignal = true;
+                    m_hasSignal = false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                continue;
+            }
+
+            // We got a valid sample!
+            if (!m_hasSignal || loggedNoSignal) {
+                spdlog::info("Signal detected - capture started");
+                m_hasSignal = true;
+                loggedNoSignal = false;
+            }
+            consecutiveEmpty = 0;
 
             // Convert to D3D11 texture
             ComPtr<ID3D11Texture2D> texture = ConvertToTexture(sample);
@@ -807,75 +612,257 @@ private:
             if (texture) {
                 USBFrame frame;
                 frame.texture = texture;
-                frame.timestamp = GetCurrentTimestamp();
-                frame.frameIndex = m_frameCount++;
+                
+                // Skip backwards-going timestamps
+                if (timestamp < m_lastDeviceTimestamp && m_lastDeviceTimestamp > 0) {
+                    spdlog::debug("Skipping backwards video timestamp");
+                } else {
+                    m_lastDeviceTimestamp = timestamp;
 
-                // Add to queue
+                    if (!m_clockAnchored && timestamp > 0) {
+                        m_anchorMfTime = timestamp;
+                        m_anchorQpcUs = qpcUs;
+                        m_clockAnchored = true;
+                        spdlog::info("USB video clock anchor set: MF={} QPC_us={}", timestamp, qpcUs);
+                    }
+                }
+
+                // Calculate synchronized timestamp
+                if (m_clockAnchored && timestamp > 0) {
+                    int64_t deltaMfUs = static_cast<int64_t>(timestamp - m_anchorMfTime) / 10;
+                    frame.timestamp = static_cast<uint64_t>(static_cast<int64_t>(m_anchorQpcUs) + deltaMfUs);
+                } else {
+                    frame.timestamp = qpcUs;
+                }
+
+                // Smooth out micro-stutters: lock timestamp intervals to expected frame rate if within 25% tolerance
+                if (m_lastValidTimestamp > 0 && m_fps > 0) {
+                    uint64_t expectedInterval = 1000000 / m_fps;
+                    int64_t diff = static_cast<int64_t>(frame.timestamp - m_lastValidTimestamp);
+                    
+                    // If the delta is within 25% of expected, force it to be exactly expected
+                    // This smooths out USB scheduling jitter that causes jerky video playback
+                    if (std::abs(diff - static_cast<int64_t>(expectedInterval)) < static_cast<int64_t>(expectedInterval / 4)) {
+                        frame.timestamp = m_lastValidTimestamp + expectedInterval;
+                    }
+                }
+                m_lastValidTimestamp = frame.timestamp;
+
+                frame.frameIndex = static_cast<uint32_t>(m_frameCount++);
+                frame.isKeyframe = (frame.frameIndex % (m_fps > 0 ? m_fps : 60) == 0);
+
+                // DEADLOCK FIX - save texture to return OUTSIDE the lock
+                ComPtr<ID3D11Texture2D> textureToReturn = nullptr;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
 
                     // Drop oldest if full
                     if (m_frameQueue.size() >= m_bufferSize) {
+                        textureToReturn = m_frameQueue.front().texture;
                         m_frameQueue.pop();
                     }
 
                     m_frameQueue.push(frame);
                 }
 
+                // Return texture OUTSIDE the lock to avoid deadlock
+                if (textureToReturn) {
+                    ReturnTexture(textureToReturn);
+                }
+
                 m_frameAvailable.notify_one();
             }
         }
 
-        spdlog::info("USB capture thread stopped");
+        spdlog::info("USB capture thread stopped. Frames captured: {}", m_frameCount.load());
+    }
+
+    // Convert YUY2 to BGRA (respecting 2D surface pitch)
+    void ConvertYUY2ToBGRA(const BYTE* yuy2Data, BYTE* bgraData, uint32_t width, uint32_t height, LONG pitch = 0) {
+        const LONG yuy2Stride = (pitch != 0) ? pitch : static_cast<LONG>(width * 2);
+        const uint32_t bgraStride = width * 4;
+
+        for (uint32_t y = 0; y < height; y++) {
+            const BYTE* yuy2Row = yuy2Data + (static_cast<intptr_t>(y) * yuy2Stride);
+            BYTE* bgraRow = bgraData + (y * bgraStride);
+
+            for (uint32_t x = 0; x < width; x += 2) {
+                int Y0 = yuy2Row[0];
+                int U = yuy2Row[1];
+                int Y1 = yuy2Row[2];
+                int V = yuy2Row[3];
+                yuy2Row += 4;
+
+                int C0 = Y0 - 16;
+                int C1 = Y1 - 16;
+                int D = U - 128;
+                int E = V - 128;
+
+                int R0 = (298 * C0 + 409 * E + 128) >> 8;
+                int G0 = (298 * C0 - 100 * D - 208 * E + 128) >> 8;
+                int B0 = (298 * C0 + 516 * D + 128) >> 8;
+
+                int R1 = (298 * C1 + 409 * E + 128) >> 8;
+                int G1 = (298 * C1 - 100 * D - 208 * E + 128) >> 8;
+                int B1 = (298 * C1 + 516 * D + 128) >> 8;
+
+                bgraRow[0] = (BYTE)(B0 < 0 ? 0 : (B0 > 255 ? 255 : B0));
+                bgraRow[1] = (BYTE)(G0 < 0 ? 0 : (G0 > 255 ? 255 : G0));
+                bgraRow[2] = (BYTE)(R0 < 0 ? 0 : (R0 > 255 ? 255 : R0));
+                bgraRow[3] = 255;
+
+                bgraRow[4] = (BYTE)(B1 < 0 ? 0 : (B1 > 255 ? 255 : B1));
+                bgraRow[5] = (BYTE)(G1 < 0 ? 0 : (G1 > 255 ? 255 : G1));
+                bgraRow[6] = (BYTE)(R1 < 0 ? 0 : (R1 > 255 ? 255 : R1));
+                bgraRow[7] = 255;
+
+                bgraRow += 8;
+            }
+        }
+    }
+
+    // Convert NV12 to BGRA (respecting 2D surface pitch)
+    void ConvertNV12ToBGRA(const BYTE* nv12Data, BYTE* bgraData, uint32_t width, uint32_t height, LONG pitch = 0) {
+        const LONG nv12Stride = (pitch > 0) ? pitch : static_cast<LONG>(width);
+        const BYTE* yPlane = nv12Data;
+        const BYTE* uvPlane = nv12Data + (static_cast<size_t>(nv12Stride) * height);
+        const uint32_t bgraStride = width * 4;
+
+        for (uint32_t y = 0; y < height; y++) {
+            const BYTE* yRow = yPlane + (static_cast<size_t>(y) * nv12Stride);
+            const BYTE* uvRow = uvPlane + (static_cast<size_t>(y / 2) * nv12Stride);
+            BYTE* bgraRow = bgraData + (y * bgraStride);
+
+            for (uint32_t x = 0; x < width; x += 2) {
+                int Y0 = yRow[0];
+                int U = uvRow[0];
+                int V = uvRow[1];
+                int Y1 = yRow[1];
+
+                int C0 = Y0 - 16;
+                int C1 = Y1 - 16;
+                int D = U - 128;
+                int E = V - 128;
+
+                int R0 = (298 * C0 + 409 * E + 128) >> 8;
+                int G0 = (298 * C0 - 100 * D - 208 * E + 128) >> 8;
+                int B0 = (298 * C0 + 516 * D + 128) >> 8;
+
+                int R1 = (298 * C1 + 409 * E + 128) >> 8;
+                int G1 = (298 * C1 - 100 * D - 208 * E + 128) >> 8;
+                int B1 = (298 * C1 + 516 * D + 128) >> 8;
+
+                bgraRow[0] = (BYTE)(B0 < 0 ? 0 : (B0 > 255 ? 255 : B0));
+                bgraRow[1] = (BYTE)(G0 < 0 ? 0 : (G0 > 255 ? 255 : G0));
+                bgraRow[2] = (BYTE)(R0 < 0 ? 0 : (R0 > 255 ? 255 : R0));
+                bgraRow[3] = 255;
+
+                bgraRow[4] = (BYTE)(B1 < 0 ? 0 : (B1 > 255 ? 255 : B1));
+                bgraRow[5] = (BYTE)(G1 < 0 ? 0 : (G1 > 255 ? 255 : G1));
+                bgraRow[6] = (BYTE)(R1 < 0 ? 0 : (R1 > 255 ? 255 : R1));
+                bgraRow[7] = 255;
+
+                yRow += 2;
+                uvRow += 2;
+                bgraRow += 8;
+            }
+        }
     }
 
     // Convert Media Foundation sample to D3D11 texture
     ComPtr<ID3D11Texture2D> ConvertToTexture(IMFSample* sample) {
         if (!sample || !m_d3d11Device) return nullptr;
 
-        // Get buffer
         ComPtr<IMFMediaBuffer> buffer;
-        HRESULT hr = sample->ConvertToContiguousBuffer(&buffer);
+        HRESULT hr = sample->GetBufferByIndex(0, &buffer);
         if (FAILED(hr)) return nullptr;
 
-        // Lock buffer
+        ComPtr<IMF2DBuffer> buffer2D;
         BYTE* data = nullptr;
+        LONG pitch = 0;
         DWORD length = 0;
-        hr = buffer->Lock(&data, nullptr, &length);
+        
+        bool is2D = SUCCEEDED(buffer.As(&buffer2D));
+        
+        if (is2D) {
+            hr = buffer2D->Lock2D(&data, &pitch);
+        } else {
+            hr = buffer->Lock(&data, nullptr, &length);
+            // Calculate pitch for 1D buffer fallback
+            if (m_isNV12) {
+                pitch = m_width;
+            } else if (m_isYUY2) {
+                pitch = m_width * 2;
+            } else {
+                pitch = m_width * 4;
+            }
+        }
+        
         if (FAILED(hr) || !data) return nullptr;
 
-        // Validate size (RGB32 = 4 bytes per pixel)
-        DWORD expectedSize = m_width * m_height * 4;
-        if (length < expectedSize) {
-            spdlog::warn("Buffer size mismatch: {} < {}", length, expectedSize);
-            buffer->Unlock();
-            return nullptr;
-        }
-
-        // Create D3D11 texture
+        // Get or create D3D11 texture
         ComPtr<ID3D11Texture2D> texture;
-        D3D11_TEXTURE2D_DESC desc = {};
-        desc.Width = m_width;
-        desc.Height = m_height;
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        desc.SampleDesc.Count = 1;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        {
+            std::lock_guard<std::mutex> lock(m_poolMutex);
+            if (!m_texturePool.empty()) {
+                texture = m_texturePool.front();
+                m_texturePool.pop();
 
-        D3D11_SUBRESOURCE_DATA initData = {};
-        initData.pSysMem = data;
-        initData.SysMemPitch = m_width * 4;
-
-        hr = m_d3d11Device->CreateTexture2D(&desc, &initData, &texture);
-        buffer->Unlock();
-
-        if (FAILED(hr)) {
-            spdlog::warn("CreateTexture2D failed: 0x{:08X}", static_cast<uint32_t>(hr));
-            return nullptr;
+                D3D11_TEXTURE2D_DESC desc;
+                texture->GetDesc(&desc);
+                if (desc.Width != m_width || desc.Height != m_height) {
+                    texture = nullptr;
+                }
+            }
         }
 
+        if (!texture) {
+            D3D11_TEXTURE2D_DESC desc = {};
+            desc.Width = m_width;
+            desc.Height = m_height;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+            hr = m_d3d11Device->CreateTexture2D(&desc, nullptr, &texture);
+            if (FAILED(hr)) {
+                spdlog::warn("CreateTexture2D failed: 0x{:08X}", static_cast<uint32_t>(hr));
+                if (is2D) buffer2D->Unlock2D();
+                else buffer->Unlock();
+                return nullptr;
+            }
+        }
+
+        // Convert and upload
+        if (m_isYUY2) {
+            std::vector<BYTE> bgraBuffer(m_width * m_height * 4);
+            ConvertYUY2ToBGRA(data, bgraBuffer.data(), m_width, m_height, pitch);
+            m_d3d11Context->UpdateSubresource(texture.Get(), 0, nullptr, bgraBuffer.data(), m_width * 4, 0);
+        }
+        else if (m_isNV12) {
+            std::vector<BYTE> bgraBuffer(m_width * m_height * 4);
+            ConvertNV12ToBGRA(data, bgraBuffer.data(), m_width, m_height, pitch);
+            m_d3d11Context->UpdateSubresource(texture.Get(), 0, nullptr, bgraBuffer.data(), m_width * 4, 0);
+        }
+        else {
+            // Wait, we need to handle pitch properly for RGB32 if it's 2D buffer
+            if (is2D && pitch != m_width * 4) {
+                std::vector<BYTE> bgraBuffer(m_width * m_height * 4);
+                for (uint32_t y = 0; y < m_height; y++) {
+                    memcpy(bgraBuffer.data() + y * m_width * 4, data + y * pitch, m_width * 4);
+                }
+                m_d3d11Context->UpdateSubresource(texture.Get(), 0, nullptr, bgraBuffer.data(), m_width * 4, 0);
+            } else {
+                m_d3d11Context->UpdateSubresource(texture.Get(), 0, nullptr, data, m_width * 4, 0);
+            }
+        }
+
+        if (is2D) buffer2D->Unlock2D();
+        else buffer->Unlock();
+        
         return texture;
     }
 
@@ -896,13 +883,32 @@ private:
 
     uint32_t m_width;
     uint32_t m_height;
+    uint32_t m_fps;
     uint32_t m_bufferSize;
-    uint64_t m_frameCount;
+    std::atomic<uint64_t> m_frameCount;
 
     bool m_comInitialized;
     bool m_mfInitialized;
+    
+    // --- A/V SYNC: QPC<->MF clock anchor ---
+    LONGLONG m_anchorMfTime;
+    uint64_t m_anchorQpcUs;
+    bool m_clockAnchored;
+    LONGLONG m_lastDeviceTimestamp;
+    uint64_t m_lastValidTimestamp;
+
+    uint32_t m_bytesPerPixel;
+    bool m_isYUY2;
+    bool m_isNV12;
+
+    // No-signal detection
+    std::atomic<int> m_noSignalCount;
+    std::atomic<bool> m_hasSignal;
 
     std::queue<USBFrame> m_frameQueue;
     std::mutex m_mutex;
     std::condition_variable m_frameAvailable;
+
+    std::queue<ComPtr<ID3D11Texture2D>> m_texturePool;
+    std::mutex m_poolMutex;
 };

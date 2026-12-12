@@ -1,0 +1,59 @@
+name: Build x64
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+jobs:
+  build-x64:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\vcpkg-archives
+          key: vcpkg-x64-windows-${{ hashFiles('.github/workflows/build-x64.yml') }}
+          restore-keys: |
+            vcpkg-x64-windows-
+
+      - name: Install vcpkg dependencies (x64-windows)
+        shell: pwsh
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-archives
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT -and (Test-Path "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe")) {
+            "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe"
+          } else {
+            "C:\vcpkg\vcpkg.exe"
+          }
+          & $vcpkg install --triplet x64-windows `
+            "imgui[dx11-binding,win32-binding]" `
+            "ffmpeg[avcodec,avdevice,avformat,swscale,swresample,nvcodec]" `
+            nlohmann-json `
+            spdlog
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $vcpkg integrate install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Capture (Release | x64)
+        run: msbuild Capture\Capture.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /m
+
+      - name: Upload x64 Release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Capture-x64-Release
+          path: |
+            Capture\x64\Release\Capture.exe
+            Capture\x64\Release\*.dll
+          if-no-files-found: error
