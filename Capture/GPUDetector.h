@@ -387,6 +387,7 @@ private:
                                         desc1.BitsPerColor >= 10);
                     if (supportsHDR) return true;
                 }
+                return supportsHDR;
             }
             output.Reset();
         }

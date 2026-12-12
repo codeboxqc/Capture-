@@ -22,7 +22,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}\vcpkg-archives
-          key: vcpkg-x64-windows-${{ hashFiles('.github/workflows/build-x64.yml') }}
+          key: vcpkg-x64-windows-${{ hashFiles('.github/workflows/build.yml') }}
           restore-keys: |
             vcpkg-x64-windows-
 
@@ -49,11 +49,19 @@ jobs:
       - name: Build Capture (Release | x64)
         run: msbuild Capture\Capture.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /m
 
+      - name: Package x64 Release
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "Capture\x64\Release\Capture.exe" -Destination "dist\" -Force
+          Get-ChildItem -Path "Capture\x64\Release\*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item -Path $_.FullName -Destination "dist\" -Force
+          }
+          Compress-Archive -Path "dist\*" -DestinationPath "CaptureApp-Windows-x64.zip" -Force
+
       - name: Upload x64 Release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Capture-x64-Release
-          path: |
-            Capture\x64\Release\Capture.exe
-            Capture\x64\Release\*.dll
-          if-no-files-found: error
+          name: CaptureApp-Windows-x64
+          path: CaptureApp-Windows-x64.zip
+          retention-days: 14
