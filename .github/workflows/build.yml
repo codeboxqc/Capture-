@@ -37,12 +37,17 @@ jobs:
           } else {
             "C:\vcpkg\vcpkg.exe"
           }
-          & $vcpkg install --triplet x64-windows `
-            "imgui[dx11-binding,win32-binding]" `
-            "ffmpeg[avcodec,avdevice,avformat,swscale,swresample,nvcodec]" `
-            nlohmann-json `
-            spdlog
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location $env:RUNNER_TEMP
+          try {
+            & $vcpkg install --triplet=x64-windows `
+              "imgui[dx11-binding,win32-binding]" `
+              "ffmpeg[avcodec,avdevice,avformat,swscale,swresample,nvcodec]" `
+              nlohmann-json `
+              spdlog
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
           & $vcpkg integrate install
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
