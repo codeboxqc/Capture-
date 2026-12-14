@@ -10,6 +10,8 @@ on:
 jobs:
   build-x64:
     runs-on: windows-2022
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -70,3 +72,12 @@ jobs:
           name: CaptureApp-Windows-x64
           path: CaptureApp-Windows-x64.zip
           retention-days: 14
+
+      - name: Create GitHub Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: Capture v1.0.${{ github.run_number }}
+          files: CaptureApp-Windows-x64.zip
+          generate_release_notes: true
