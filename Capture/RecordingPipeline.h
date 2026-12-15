@@ -137,12 +137,20 @@ public:
         if (m_encoder && m_diskWriter) {
             std::vector<EncodedPacket> finalPackets;
             m_encoder->Flush(finalPackets);
+            const int64_t stepUs = static_cast<int64_t>(1000000ULL / std::max(1u, m_settings.fps));
             for (auto& packet : finalPackets) {
                 WriteTask task;
                 task.pkt = std::move(packet.pkt);
-                task.timestamp = static_cast<uint64_t>(packet.pts);
+                int64_t lastPts = m_lastEncodedVideoPts.load();
+                int64_t validPts = packet.pts;
+                if (validPts == AV_NOPTS_VALUE || validPts <= 0 ||
+                    (lastPts > 0 && std::llabs(validPts - lastPts) > 10000000LL)) {
+                    validPts = (lastPts > 0) ? (lastPts + stepUs) : 0;
+                }
+                m_lastEncodedVideoPts.store(validPts);
+                task.timestamp = static_cast<uint64_t>(validPts);
                 task.isVideo = true;
-                task.pts = packet.pts;
+                task.pts = validPts;
                 task.keyframe = packet.keyframe;
                 m_diskWriter->QueueWriteTask(std::move(task));
             }
@@ -1001,17 +1009,29 @@ private:
         m_captureD3D11Device = m_sharedD3D11Device;
         m_captureD3D11Context = m_sharedD3D11Context;
 
-        // Initialize USB Audio WITHOUT calling SimpleUSBCapture::EnumerateDevices() (which would re-activate & shutdown the open UVC source!)
-        if (settings.captureAudio) {
-            const std::string& videoDeviceName = m_usbCapture->GetDeviceName();
-            int audioDeviceIndex = USBAudioCapture::FindMatchingAudioDevice(videoDeviceName);
+        // Initialize USB Audio (WASAPI) — respects explicit Hardware tab selection or auto-matches by ContainerId/VID/PID/Name
+        if (settings.captureAudio && settings.usbAudioDeviceIndex != -2) {
+            int audioDeviceIndex = settings.usbAudioDeviceIndex;
+            std::wstring audioEndpointId = settings.usbAudioDeviceId;
 
-            if (audioDeviceIndex >= 0) {
+            if (audioDeviceIndex < 0 && audioEndpointId.empty()) {
+                audioDeviceIndex = USBAudioCapture::FindMatchingAudioDevice(
+                    m_usbCapture->GetDeviceName(),
+                    m_usbCapture->GetVendorId(),
+                    m_usbCapture->GetProductId(),
+                    m_usbCapture->GetSymbolicLink()
+                );
+            }
+
+            if (audioDeviceIndex >= 0 || !audioEndpointId.empty()) {
                 m_usbAudioCapture = std::make_unique<USBAudioCapture>();
-                if (!m_usbAudioCapture->Initialize(audioDeviceIndex)) {
-                    spdlog::warn("Failed to initialize USB audio capture");
+                if (!m_usbAudioCapture->Initialize(audioDeviceIndex, audioEndpointId)) {
+                    spdlog::warn("Failed to initialize USB audio capture (idx={})", audioDeviceIndex);
                     m_usbAudioCapture.reset();
                 }
+            } else {
+                spdlog::warn("No USB audio capture device matched video '{}' (VID:{:04X} PID:{:04X}); select it manually in Hardware tab",
+                    m_usbCapture->GetDeviceName(), m_usbCapture->GetVendorId(), m_usbCapture->GetProductId());
             }
         }
 
@@ -1044,7 +1064,7 @@ private:
                 m_usbAudioCapture->GetSampleRate(),
                 m_usbAudioCapture->GetChannels(),
                 m_usbAudioCapture->GetBitDepth(),
-                m_usbAudioCapture->GetBitDepth() == 32,
+                m_usbAudioCapture->IsFloat(),
                 0
             );
         }
@@ -1071,6 +1091,14 @@ private:
         uint32_t maxSafeUsbFrames = (m_gpuInfo.dedicatedVideoMemory >= 2ULL * 1024 * 1024 * 1024) ? 48u : 20u;
         uint32_t ringBufferSize = std::clamp(settings.ringBufferSize, 16u, maxSafeUsbFrames);
 
+        // Start USB audio stream BEFORE video frames arrive so audio is flowing from frame 0
+        if (m_usbAudioCapture) {
+            if (!m_usbAudioCapture->Start(128)) {
+                spdlog::warn("Failed to start USB audio capture");
+                m_usbAudioCapture.reset();
+            }
+        }
+
         // Start USB capture BEFORE launching consumer threads so frames arrive immediately
         if (!m_usbCapture->Start(ringBufferSize)) {
             spdlog::error("Failed to start USB3 capture");
@@ -1079,6 +1107,7 @@ private:
             return false;
         }
 
+        m_lastEncodedVideoPts.store(0);
         m_recordingStartTime.store(GetCurrentTimestampUs());
         m_recording = true;
 
@@ -1088,21 +1117,16 @@ private:
         m_syncThread = std::thread(&RecordingPipeline::SyncLoop, this);
 
         if (m_usbAudioCapture) {
-            if (m_usbAudioCapture->Start(128)) {
-                m_usbAudioThread = std::thread(&RecordingPipeline::USBAudioLoop, this);
-            }
-            else {
-                spdlog::warn("Failed to start USB audio capture");
-                m_usbAudioCapture.reset();
-            }
+            m_usbAudioThread = std::thread(&RecordingPipeline::USBAudioLoop, this);
         }
         if (m_micCapture) {
             m_micThread = std::thread(&RecordingPipeline::MicAudioLoop, this);
         }
 
+        std::string audioTag = m_usbAudioCapture ? (" + Audio: " + m_usbAudioCapture->GetDeviceName()) : " + No USB Audio";
         std::string usbStartMsg = "USB3 Recording (" + std::to_string(m_settings.width) + "x" +
             std::to_string(m_settings.height) + "@" + std::to_string(m_settings.fps) + " " +
-            m_usbCapture->GetFormatName() + " + " + m_encoder->GetEncoderName() + ")";
+            m_usbCapture->GetFormatName() + " + " + m_encoder->GetEncoderName() + audioTag + ")";
         spdlog::info("{}", usbStartMsg);
         if (m_statusCallback) m_statusCallback(usbStartMsg);
         return true;
@@ -1638,11 +1662,16 @@ private:
                 for (auto& packet : encodedPackets) {
                     WriteTask task;
                     task.pkt = std::move(packet.pkt);
-                    // Use packet PTS as the task timestamp. 
-                    // This is the original QPC timestamp of the frame.
-                    task.timestamp = static_cast<uint64_t>(packet.pts);
+                    // Guard against encoders (e.g. MFT/QSV) that drop or rewrite PTS out of QPC domain
+                    int64_t validPts = packet.pts;
+                    if (validPts == AV_NOPTS_VALUE || validPts <= 0 ||
+                        std::llabs(validPts - static_cast<int64_t>(frame.timestamp)) > 10000000LL) {
+                        validPts = static_cast<int64_t>(frame.timestamp);
+                    }
+                    m_lastEncodedVideoPts.store(validPts);
+                    task.timestamp = static_cast<uint64_t>(validPts);
                     task.isVideo = true;
-                    task.pts = packet.pts;
+                    task.pts = validPts;
                     task.keyframe = packet.keyframe;
                     m_diskWriter->QueueWriteTask(std::move(task));
                 }
@@ -1748,6 +1777,7 @@ private:
     // FIX: A/V sync - shared recording clock
     std::atomic<uint64_t> m_recordingStartTime;   // When recording started (common reference)
     std::atomic<uint64_t> m_firstVideoTimestamp;  // First video frame's device timestamp
+    std::atomic<int64_t> m_lastEncodedVideoPts{ 0 };
 
     // Mouse click animation state
     bool m_lastLeftButtonState = false;

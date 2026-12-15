@@ -80,6 +80,8 @@ public:
         , m_previewWidth(0)
         , m_previewHeight(0)
         , m_previewSeq(0)
+        , m_vendorId(0)
+        , m_productId(0)
     {
     }
 
@@ -384,7 +386,23 @@ public:
             }
             CoTaskMemFree(deviceName);
         }
-        spdlog::info("Opening USB3 capture device [{}]: {}", deviceIndex, m_deviceName);
+        m_symbolicLink.clear();
+        m_vendorId = 0;
+        m_productId = 0;
+        WCHAR* symLink = nullptr;
+        UINT32 symLen = 0;
+        if (SUCCEEDED(activateArray[deviceIndex]->GetAllocatedString(
+            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &symLink, &symLen)) && symLink) {
+            int size = WideCharToMultiByte(CP_UTF8, 0, symLink, -1, nullptr, 0, nullptr, nullptr);
+            if (size > 1) {
+                m_symbolicLink.resize(size - 1);
+                WideCharToMultiByte(CP_UTF8, 0, symLink, -1, &m_symbolicLink[0], size, nullptr, nullptr);
+            }
+            ExtractVidPid(symLink, m_vendorId, m_productId);
+            CoTaskMemFree(symLink);
+        }
+        spdlog::info("Opening USB3 capture device [{}]: {} (VID:{:04X} PID:{:04X})",
+            deviceIndex, m_deviceName, m_vendorId, m_productId);
 
         // Retry ActivateObject briefly in case a preview handle was closed milliseconds earlier
         for (int attempt = 0; attempt < 4; ++attempt) {
@@ -588,6 +606,9 @@ public:
     uint32_t GetHeight() const { return m_height; }
     uint32_t GetFPS() const { return m_fps; }
     const std::string& GetDeviceName() const { return m_deviceName; }
+    const std::string& GetSymbolicLink() const { return m_symbolicLink; }
+    uint16_t GetVendorId() const { return m_vendorId; }
+    uint16_t GetProductId() const { return m_productId; }
     std::string GetFormatName() const { return SubtypeToFormatName(m_subtype); }
     const std::vector<USBVideoMode>& GetAvailableModes() const { return m_availableModes; }
     bool IsRunning() const { return m_running; }
@@ -695,6 +716,9 @@ private:
     }
 
     void CaptureThreadFunc() {
+        HRESULT hrThreadCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool threadComInit = SUCCEEDED(hrThreadCom);
+
         spdlog::info("USB3 capture thread started ({}x{} @ {}fps [{}])",
             m_width, m_height, m_fps, SubtypeToFormatName(m_subtype));
 
@@ -719,7 +743,9 @@ private:
             LARGE_INTEGER qpcFreq, qpcNow;
             QueryPerformanceFrequency(&qpcFreq);
             QueryPerformanceCounter(&qpcNow);
-            uint64_t qpcUs = (static_cast<uint64_t>(qpcNow.QuadPart) * 1000000ULL) / static_cast<uint64_t>(qpcFreq.QuadPart);
+            const uint64_t qpcRaw = static_cast<uint64_t>(qpcNow.QuadPart);
+            const uint64_t qpcDen = static_cast<uint64_t>(qpcFreq.QuadPart);
+            uint64_t qpcUs = (qpcDen > 0) ? ((qpcRaw / qpcDen) * 1000000ULL + ((qpcRaw % qpcDen) * 1000000ULL) / qpcDen) : 0ULL;
 
             if (!m_running) {
                 if (sample) sample->Release();
@@ -842,6 +868,9 @@ private:
         }
 
         spdlog::info("USB3 capture thread stopped. Frames captured: {}", m_frameCount.load());
+        if (threadComInit) {
+            CoUninitialize();
+        }
     }
 
     bool EnsureSwsConverter(AVPixelFormat srcFmt, uint32_t width, uint32_t height) {
@@ -1098,6 +1127,9 @@ private:
     ComPtr<IMFSourceReader> m_sourceReader;
 
     std::string m_deviceName;
+    std::string m_symbolicLink;
+    uint16_t m_vendorId;
+    uint16_t m_productId;
     std::vector<USBVideoMode> m_availableModes;
 
     std::atomic<bool> m_running;

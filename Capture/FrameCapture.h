@@ -347,7 +347,9 @@ private:
             LARGE_INTEGER qpcFreq, qpcNow;
             QueryPerformanceFrequency(&qpcFreq);
             QueryPerformanceCounter(&qpcNow);
-            frame.timestamp = (qpcNow.QuadPart * 1000000ULL) / qpcFreq.QuadPart;
+            const uint64_t qRaw = static_cast<uint64_t>(qpcNow.QuadPart);
+            const uint64_t qDen = static_cast<uint64_t>(qpcFreq.QuadPart);
+            frame.timestamp = (qDen > 0) ? ((qRaw / qDen) * 1000000ULL + ((qRaw % qDen) * 1000000ULL) / qDen) : 0ULL;
         }
         frame.frameIndex = static_cast<uint32_t>(currentFrameIndex);
         frame.isKeyframe = (currentFrameIndex == 0) || (currentFrameIndex % keyframeInterval == 0);
@@ -456,7 +458,12 @@ private:
         QueryPerformanceFrequency(&qpcFreq);
         LARGE_INTEGER qpcOrigin;
         QueryPerformanceCounter(&qpcOrigin);
-        const uint64_t originUs = (static_cast<uint64_t>(qpcOrigin.QuadPart) * 1000000ULL) / static_cast<uint64_t>(qpcFreq.QuadPart);
+        auto qpcToUs = [&](LONGLONG raw) -> uint64_t {
+            const uint64_t q = static_cast<uint64_t>(raw);
+            const uint64_t f = static_cast<uint64_t>(qpcFreq.QuadPart);
+            return (f > 0) ? ((q / f) * 1000000ULL + ((q % f) * 1000000ULL) / f) : 0ULL;
+        };
+        const uint64_t originUs = qpcToUs(qpcOrigin.QuadPart);
         uint64_t tickIndex = 0;
         bool hasCapturedLiveDxgiFrame = false;
 
@@ -469,7 +476,7 @@ private:
 
             LARGE_INTEGER qpcNow;
             QueryPerformanceCounter(&qpcNow);
-            uint64_t nowUs = (static_cast<uint64_t>(qpcNow.QuadPart) * 1000000ULL) / static_cast<uint64_t>(qpcFreq.QuadPart);
+            uint64_t nowUs = qpcToUs(qpcNow.QuadPart);
 
             if (nowUs < targetTimestampUs) {
                 uint64_t remainingUs = targetTimestampUs - nowUs;
@@ -484,7 +491,7 @@ private:
                 // Precision spin-yield for the final sub-millisecond window
                 while (m_running) {
                     QueryPerformanceCounter(&qpcNow);
-                    nowUs = (static_cast<uint64_t>(qpcNow.QuadPart) * 1000000ULL) / static_cast<uint64_t>(qpcFreq.QuadPart);
+                    nowUs = qpcToUs(qpcNow.QuadPart);
                     if (nowUs >= targetTimestampUs) break;
                     YieldProcessor();
                 }

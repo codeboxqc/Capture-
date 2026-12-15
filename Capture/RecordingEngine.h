@@ -172,6 +172,8 @@ struct RecordingSettings {
     uint32_t gpuIndex = 0;
     uint32_t displayIndex = 0;
     int32_t usbDeviceIndex = -1;
+    int32_t usbAudioDeviceIndex = -1;  // -1 = Auto-Match USB audio, -2 = Disabled/Mute, >=0 = explicit audio capture device
+    std::wstring usbAudioDeviceId;     // Stable WASAPI endpoint ID when explicitly selected
     int32_t usbModeIndex = -1; // -1 = Smart Auto (prefers 16:9 60fps uncompressed YUY2/NV12)
 
     // --- CAMERA OPTIONS ---

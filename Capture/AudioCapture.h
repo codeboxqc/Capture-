@@ -416,7 +416,9 @@ private:
                 std::this_thread::sleep_for(std::chrono::milliseconds(4));
                 LARGE_INTEGER qpcNow;
                 QueryPerformanceCounter(&qpcNow);
-                uint64_t nowUs = (qpcNow.QuadPart * 1000000ULL) / qpcFreq.QuadPart;
+                const uint64_t qpcRaw = static_cast<uint64_t>(qpcNow.QuadPart);
+                const uint64_t qpcDen = static_cast<uint64_t>(qpcFreq.QuadPart);
+                uint64_t nowUs = (qpcDen > 0) ? ((qpcRaw / qpcDen) * 1000000ULL + ((qpcRaw % qpcDen) * 1000000ULL) / qpcDen) : 0ULL;
                 if (lastPacketEndUs == 0) {
                     lastPacketEndUs = nowUs;
                 } else if (nowUs >= lastPacketEndUs + 20000ULL) {
@@ -450,7 +452,9 @@ private:
 
                     LARGE_INTEGER qpcNow;
                     QueryPerformanceCounter(&qpcNow);
-                    uint64_t nowUs = (qpcNow.QuadPart * 1000000ULL) / qpcFreq.QuadPart;
+                    const uint64_t qpcRaw = static_cast<uint64_t>(qpcNow.QuadPart);
+                    const uint64_t qpcDen = static_cast<uint64_t>(qpcFreq.QuadPart);
+                    uint64_t nowUs = (qpcDen > 0) ? ((qpcRaw / qpcDen) * 1000000ULL + ((qpcRaw % qpcDen) * 1000000ULL) / qpcDen) : 0ULL;
                     uint64_t durationUs = (static_cast<uint64_t>(numFramesAvailable) * 1000000ULL) / m_sampleRate;
                     if (lastPacketEndUs > 0 && nowUs < lastPacketEndUs + durationUs && lastPacketEndUs <= nowUs + 50000ULL) {
                         packet.timestamp = lastPacketEndUs;

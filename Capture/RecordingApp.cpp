@@ -440,12 +440,15 @@ private:
     int m_selectedGPU = 0;
     int m_selectedDisplay = 0;
     int m_selectedUSBDevice = -1;
+    int m_selectedUSBAudioDevice = -1; // -1 = Auto-Match, -2 = Disabled, >=0 = explicit audio capture device
     int m_durationMinutes = 0;   // Auto-stop limit (kept for backward compatibility)
 
     std::vector<DisplayInfo> m_displayList;
     std::vector<USBDeviceInfo> m_usbDeviceList;
+    std::vector<USBAudioDeviceInfo> m_usbAudioDeviceList;
     std::vector<std::string> m_displayNames;
     std::vector<std::string> m_usbDeviceNames;
+    std::vector<std::string> m_usbAudioDeviceNames;
 
     VirtualDisplayManager m_displayManager; 
     HWND m_hWnd = nullptr;
@@ -520,6 +523,9 @@ private:
         for (const auto& mf : mfDevices) {
             USBDeviceInfo info;
             info.deviceName = mf.name;
+            info.devicePath = mf.symbolicLink;
+            info.vendorId = mf.vendorId;
+            info.productId = mf.productId;
             info.isVideoCapture = true;
             info.deviceType = "Video Capture";
             info.maxWidth = mf.width;
@@ -528,17 +534,84 @@ private:
             for (const auto& d : detected) {
                 if (d.deviceName == mf.name) {
                     info.deviceType = d.deviceType;
-                    info.vendorId = d.vendorId;
-                    info.productId = d.productId;
+                    if (info.vendorId == 0) info.vendorId = d.vendorId;
+                    if (info.productId == 0) info.productId = d.productId;
                     break;
                 }
             }
             m_usbDeviceList.push_back(info);
-            m_usbDeviceNames.push_back(info.deviceName + " [" + info.deviceType + "]");
+
+            char labelBuf[256];
+            if (info.vendorId != 0) {
+                snprintf(labelBuf, sizeof(labelBuf), "%s [%s | %ux%u@%u | VID:%04X]",
+                    info.deviceName.c_str(), info.deviceType.c_str(),
+                    info.maxWidth, info.maxHeight, info.maxFps, info.vendorId);
+            } else {
+                snprintf(labelBuf, sizeof(labelBuf), "%s [%s | %ux%u@%u]",
+                    info.deviceName.c_str(), info.deviceType.c_str(),
+                    info.maxWidth, info.maxHeight, info.maxFps);
+            }
+            m_usbDeviceNames.push_back(labelBuf);
         }
 
         if (m_selectedUSBDevice >= static_cast<int>(m_usbDeviceNames.size())) {
             m_selectedUSBDevice = -1;
+        }
+
+        DetectUSBAudioDevices();
+    }
+
+    void DetectUSBAudioDevices() {
+        std::wstring prevEndpointId;
+        if (m_selectedUSBAudioDevice >= 0 &&
+            m_selectedUSBAudioDevice < static_cast<int>(m_usbAudioDeviceList.size())) {
+            prevEndpointId = m_usbAudioDeviceList[m_selectedUSBAudioDevice].endpointId;
+        }
+
+        m_usbAudioDeviceList = USBAudioCapture::EnumerateAudioDevices();
+        m_usbAudioDeviceNames.clear();
+
+        for (const auto& dev : m_usbAudioDeviceList) {
+            char labelBuf[320];
+            const char* tag = dev.isCaptureCardAudio ? "USB Capture Audio" : "Audio Capture";
+            if (dev.vendorId != 0) {
+                snprintf(labelBuf, sizeof(labelBuf), "%s [%s | VID:%04X]",
+                    dev.name.c_str(), tag, dev.vendorId);
+            } else {
+                snprintf(labelBuf, sizeof(labelBuf), "%s [%s]",
+                    dev.name.c_str(), tag);
+            }
+            m_usbAudioDeviceNames.push_back(labelBuf);
+        }
+
+        // Preserve previously selected endpoint across refreshes
+        if (!prevEndpointId.empty()) {
+            m_selectedUSBAudioDevice = -1;
+            for (size_t i = 0; i < m_usbAudioDeviceList.size(); ++i) {
+                if (m_usbAudioDeviceList[i].endpointId == prevEndpointId) {
+                    m_selectedUSBAudioDevice = static_cast<int>(i);
+                    break;
+                }
+            }
+        } else if (m_selectedUSBAudioDevice >= static_cast<int>(m_usbAudioDeviceList.size())) {
+            m_selectedUSBAudioDevice = -1;
+        }
+
+        AutoPairSelectedUSBAudio(false);
+    }
+
+    void AutoPairSelectedUSBAudio(bool forceAutoSelect) {
+        if (m_selectedUSBDevice < 0 || m_selectedUSBDevice >= static_cast<int>(m_usbDeviceList.size())) {
+            return;
+        }
+        if (!forceAutoSelect && m_selectedUSBAudioDevice != -1) {
+            return;
+        }
+        const auto& vidDev = m_usbDeviceList[m_selectedUSBDevice];
+        int matched = USBAudioCapture::FindMatchingAudioDevice(
+            vidDev.deviceName, vidDev.vendorId, vidDev.productId, vidDev.devicePath);
+        if (matched >= 0 && matched < static_cast<int>(m_usbAudioDeviceList.size())) {
+            m_selectedUSBAudioDevice = matched;
         }
     }
 
@@ -1151,9 +1224,9 @@ private:
                     ImGui::Separator();
                     ImGui::Spacing();
 
-                    // USB Device Selection
+                    // USB Video Capture Device Selection (Device 1: Video)
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
-                    ImGui::Text("USB CAPTURE DEVICES");
+                    ImGui::Text("USB VIDEO CAPTURE DEVICES (%zu)", m_usbDeviceNames.size());
                     ImGui::PopStyleColor();
                     ImGui::Spacing();
 
@@ -1161,15 +1234,71 @@ private:
                         if (ImGui::BeginListBox("##USBDevices", ImVec2(-1, 60))) {
                             for (size_t i = 0; i < m_usbDeviceNames.size(); i++) {
                                 const bool isSelected = (m_selectedUSBDevice == (int)i);
-                                if (ImGui::Selectable(m_usbDeviceNames[i].c_str(), isSelected)) m_selectedUSBDevice = static_cast<int>(i);
+                                if (ImGui::Selectable(m_usbDeviceNames[i].c_str(), isSelected)) {
+                                    m_selectedUSBDevice = static_cast<int>(i);
+                                    AutoPairSelectedUSBAudio(true);
+                                }
                             }
                             ImGui::EndListBox();
                         }
-                        if (ImGui::Button("Clear Selection", ImVec2(120, 0))) { m_selectedUSBDevice = -1; }
+                        if (ImGui::Button("Clear Video Selection", ImVec2(160, 0))) {
+                            m_selectedUSBDevice = -1;
+                        }
                     }
                     else {
                         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1.0f));
-                        ImGui::Text("No USB capture devices detected");
+                        ImGui::Text("No USB video capture devices detected");
+                        ImGui::PopStyleColor();
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+
+                    // USB / Capture Card Audio Device Selection (Device 2: Audio)
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
+                    ImGui::Text("USB AUDIO CAPTURE DEVICES (%zu)", m_usbAudioDeviceNames.size());
+                    ImGui::PopStyleColor();
+                    ImGui::Spacing();
+
+                    if (!m_usbAudioDeviceNames.empty()) {
+                        if (ImGui::BeginListBox("##USBAudioDevices", ImVec2(-1, 75))) {
+                            for (size_t i = 0; i < m_usbAudioDeviceNames.size(); i++) {
+                                const bool isSelected = (m_selectedUSBAudioDevice == (int)i);
+                                if (ImGui::Selectable(m_usbAudioDeviceNames[i].c_str(), isSelected)) {
+                                    m_selectedUSBAudioDevice = static_cast<int>(i);
+                                }
+                            }
+                            ImGui::EndListBox();
+                        }
+
+                        if (ImGui::Button("Auto-Match Audio", ImVec2(140, 0))) {
+                            m_selectedUSBAudioDevice = -1;
+                            AutoPairSelectedUSBAudio(true);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Mute USB Audio", ImVec2(130, 0))) {
+                            m_selectedUSBAudioDevice = -2;
+                        }
+                        ImGui::SameLine();
+                        if (m_selectedUSBAudioDevice == -2) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.9f, 0.4f, 0.4f, 1.0f));
+                            ImGui::Text("Audio: Muted");
+                            ImGui::PopStyleColor();
+                        } else if (m_selectedUSBAudioDevice >= 0 &&
+                                   m_selectedUSBAudioDevice < static_cast<int>(m_usbAudioDeviceList.size())) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.3f, 0.9f, 0.3f, 1.0f));
+                            ImGui::Text("Active: %s", m_usbAudioDeviceList[m_selectedUSBAudioDevice].name.c_str());
+                            ImGui::PopStyleColor();
+                        } else {
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.8f, 0.8f, 0.3f, 1.0f));
+                            ImGui::Text("Audio: Auto-Match on Start");
+                            ImGui::PopStyleColor();
+                        }
+                    }
+                    else {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1.0f));
+                        ImGui::Text("No audio capture devices detected (check Windows Sound -> Recording)");
                         ImGui::PopStyleColor();
                     }
 
@@ -1284,7 +1413,7 @@ private:
                         ImGui::Text("ACTIVE CAPTURE & ENCODER PIPELINE");
                         ImGui::PopStyleColor();
                         ImGui::Text("Capture Backend: %s", g_metrics.activeCaptureBackend.c_str());
-                        ImGui::Text("Video Encoder: %s", g_metrics.activeEncoderName.c_str());
+                        ImGui::Text("Video Encoder: %s  |  Audio Tracks: %u", g_metrics.activeEncoderName.c_str(), g_metrics.activeAudioTracks);
                         ImGui::Text("Encoded Frames: %u  |  Dropped: %u  |  Written: %.2f MB",
                             g_metrics.encodedFrames, g_metrics.droppedFrames,
                             static_cast<double>(g_metrics.totalBytesWritten) / (1024.0 * 1024.0));
@@ -1416,6 +1545,12 @@ ImGui::EndTabBar();
         g_settings.gpuIndex = m_selectedGPU;
         g_settings.displayIndex = m_selectedDisplay;
         g_settings.usbDeviceIndex = m_selectedUSBDevice;
+        g_settings.usbAudioDeviceIndex = m_selectedUSBAudioDevice;
+        g_settings.usbAudioDeviceId.clear();
+        if (m_selectedUSBAudioDevice >= 0 &&
+            m_selectedUSBAudioDevice < static_cast<int>(m_usbAudioDeviceList.size())) {
+            g_settings.usbAudioDeviceId = m_usbAudioDeviceList[m_selectedUSBAudioDevice].endpointId;
+        }
         g_settings.captureBackend = static_cast<CaptureBackend>(g_captureBackendSelection);
         g_settings.showMouseCursor = g_showMouseCursor;
         g_settings.highlightCursor = g_highlightCursor;

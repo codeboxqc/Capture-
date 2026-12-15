@@ -150,7 +150,8 @@ public:
                 m_masterTrackIdx = CreateAudioTrack("Master Mix (System + Mic)", true);
             }
         } else if (m_hasSystemSource) {
-            m_systemTrackIdx = CreateAudioTrack("System Audio", true);
+            const char* trackTitle = (settings.usbDeviceIndex >= 0) ? "USB Capture Audio" : "System Audio";
+            m_systemTrackIdx = CreateAudioTrack(trackTitle, true);
         } else if (m_hasMicSource) {
             m_micTrackIdx = CreateAudioTrack("Microphone", true);
         }
@@ -972,6 +973,10 @@ private:
         int64_t elapsedUs = static_cast<int64_t>(task.timestamp) - static_cast<int64_t>(m_startTimestamp);
 
         if (elapsedUs + packetDurationUs <= 0) {
+            if (elapsedUs < -10000000LL) {
+                spdlog::warn("DiskWriter::WriteAudio dropping pre-start packet (elapsedUs={}, audioTs={}, startTs={})",
+                    elapsedUs, task.timestamp, m_startTimestamp);
+            }
             return;
         }
 
