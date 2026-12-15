@@ -57,6 +57,7 @@ extern "C" {
 #include <libavutil/pixdesc.h>
 #include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
+#include <libswresample/swresample.h>
 }
 
 using namespace Microsoft::WRL;
@@ -65,7 +66,9 @@ using namespace Microsoft::WRL;
 enum class EncoderType { NVIDIA_NVENC, AMD_AMF, INTEL_QSV, SOFTWARE };
 enum class Codec { H264, H265, AV1 };
 enum class RecordingMode { Lossless, NearLossless, CustomBitrate };
-enum class ContainerFormat { MKV, MP4, RAW };
+enum class ContainerFormat { MKV, MP4, MKV_AutoRemuxMP4, RAW };
+enum class ColorRangeMode { Full_0_255, Limited_16_235 };
+enum class ChromaFormat { YUV420, YUV444 };
 enum class CaptureBackend {
     Auto = 0,
     DXGI_DesktopDuplication = 1,
@@ -137,13 +140,24 @@ struct RecordingSettings {
     uint32_t bitrate = 50000000;
     RecordingMode mode = RecordingMode::CustomBitrate;
     Codec codec = Codec::H265;
-    ContainerFormat container = ContainerFormat::MKV;
+    ContainerFormat container = ContainerFormat::MKV_AutoRemuxMP4;
     CaptureBackend captureBackend = CaptureBackend::Auto;
     bool captureAudio = true;
+    bool captureMicrophone = false;
+    int32_t micDeviceIndex = -1;       // -1 = Default communications/console microphone
+    bool separateAudioTracks = true;   // Track 1: Master Mix, Track 2: System, Track 3: Microphone
     bool captureHDR = false;
     uint32_t audioSampleRate = 48000;
     uint16_t audioBitDepth = 24;
     std::filesystem::path outputPath = L"capture.mkv";
+
+    // --- WYSIWYG Perfect-Quality Options ---
+    ColorRangeMode colorRange = ColorRangeMode::Full_0_255;
+    ChromaFormat chromaFormat = ChromaFormat::YUV420; // Default 4:2:0 for universal Windows Media Player/editor compatibility (4:4:4 optional)
+    bool constantFrameRate = true;     // Strict CFR grid for tear-free motion & editor A/V sync
+    bool matchDisplayRefreshRate = false;
+    bool keepOriginalMkvAfterRemux = false;
+    bool excludeRecorderFromCapture = true; // Hide recorder window from screen capture (WDA_EXCLUDEFROMCAPTURE)
 
     uint64_t maxFileSize = 0;
     uint32_t ringBufferSize = 32;  // Increased from 8 to 32
@@ -158,6 +172,7 @@ struct RecordingSettings {
     uint32_t gpuIndex = 0;
     uint32_t displayIndex = 0;
     int32_t usbDeviceIndex = -1;
+    int32_t usbModeIndex = -1; // -1 = Smart Auto (prefers 16:9 60fps uncompressed YUY2/NV12)
 
     // --- CAMERA OPTIONS ---
     std::string cameraUrl = "";
@@ -166,8 +181,8 @@ struct RecordingSettings {
     std::string cameraPassword = "";
 
     // --- NEW: Quality Preset ---
-    // 0 = Lossless (QP 0), 1 = High (QP 5), 2 = Medium (QP 15), 3 = Low (QP 25)
-    uint32_t qualityPreset = 0;
+    // 0 = True Lossless (QP 0), 1 = Visually Lossless (CQP/CRF 15), 2 = Near-Lossless (CQP/CRF 19), 3 = Balanced (CQP/CRF 23)
+    uint32_t qualityPreset = 1;
 
     // --- NEW: Cursor Options ---
     bool showMouseCursor = true;
@@ -200,8 +215,12 @@ struct PerformanceMetrics {
     double encoderLatency = 0.0;
     std::string activeCaptureBackend = "Idle";
     std::string activeEncoderName = "Idle";
+    std::string activePixelFormat = "Idle";
+    std::string activeColorRange = "Full (0-255)";
+    uint32_t activeAudioTracks = 0;
     bool usingFallbackCapture = false;
     bool usingFallbackEncoder = false;
+    std::string lastRemuxedMp4Path;
 };
 
 // ========== Interface ==========
@@ -221,6 +240,10 @@ public:
 
     // --- NEW FEATURE: SCREENSHOT CAPTURE ---
     virtual bool CaptureScreenshot(const std::string& outputPath) = 0;
+
+    // --- LIVE PREVIEW SUPPORT DURING RECORDING ---
+    virtual void SetPreviewEnabled(bool enabled) = 0;
+    virtual bool GetLatestPreviewFrame(std::vector<uint8_t>& outBgra, uint32_t& outWidth, uint32_t& outHeight, uint64_t& outSequence) = 0;
 };
 
 std::unique_ptr<IRecordingEngine> CreateRecordingEngine();

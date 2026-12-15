@@ -86,8 +86,8 @@ float4 PSMain(PS_INPUT input) : SV_TARGET
         
         if (dx >= 0 && dx < cursorWidth && dy >= 0 && dy < cursorHeight)
         {
-            float2 uv = float2(dx / cursorWidth, dy / cursorHeight);
-            float4 color = cursorTexture.Sample(samLinear, uv);
+            // Exact 1:1 integer texel fetch prevents bilinear subpixel blurring of cursor edges
+            float4 color = cursorTexture.Load(int3(int(dx), int(dy), 0));
             return color; // Alpha blending handled by D3D11BlendState
         }
         return float4(0,0,0,0);
@@ -211,6 +211,8 @@ bool MouseCapture::Initialize(ComPtr<ID3D11Device> device, ComPtr<ID3D11DeviceCo
 void MouseCapture::Shutdown() {
     m_cursorTexture.Reset();
     m_cursorSRV.Reset();
+    m_cachedHCursor = nullptr;
+    m_cachedCursorData = {};
     m_vertexShader.Reset();
     m_pixelShader.Reset();
     m_samplerState.Reset();
@@ -462,38 +464,50 @@ bool MouseCapture::DrawCursorOnTexture(ID3D11Texture2D* targetTexture, int scree
     if (!m_initialized || !targetTexture) return false;
 
     MouseState state = GetMouseState();
-    if (!state.visible) return true;
-
-    CursorData cursor = CaptureCursor(state.currentCursor);
-    if (!cursor.isValid) return true;
-
-    int cursorX = state.x - offsetX - cursor.hotspotX;
-    int cursorY = state.y - offsetY - cursor.hotspotY;
+    if (!state.visible || !state.currentCursor) return true;
 
     D3DContextLockGuard ctxGuard(m_device.Get());
 
-    D3D11_TEXTURE2D_DESC curDesc;
-    if (m_cursorTexture) m_cursorTexture->GetDesc(&curDesc);
-    
-    if (!m_cursorTexture || curDesc.Width != cursor.width || curDesc.Height != cursor.height) {
-        D3D11_TEXTURE2D_DESC desc = {};
-        desc.Width = cursor.width;
-        desc.Height = cursor.height;
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        desc.SampleDesc.Count = 1;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        
-        D3D11_SUBRESOURCE_DATA sd = {};
-        sd.pSysMem = cursor.pixels.data();
-        sd.SysMemPitch = cursor.width * 4;
-        
-        if (FAILED(m_device->CreateTexture2D(&desc, &sd, &m_cursorTexture))) return false;
-        if (FAILED(m_device->CreateShaderResourceView(m_cursorTexture.Get(), nullptr, &m_cursorSRV))) return false;
-    } else {
-        m_context->UpdateSubresource(m_cursorTexture.Get(), 0, nullptr, cursor.pixels.data(), cursor.width * 4, 0);
+    bool needUpload = false;
+    if (state.currentCursor != m_cachedHCursor || !m_cachedCursorData.isValid || !m_cursorTexture || !m_cursorSRV) {
+        CursorData fresh = CaptureCursor(state.currentCursor);
+        if (!fresh.isValid) return true;
+        m_cachedCursorData = std::move(fresh);
+        m_cachedHCursor = state.currentCursor;
+        needUpload = true;
+    }
+
+    const CursorData& cursor = m_cachedCursorData;
+    int cursorX = state.x - offsetX - cursor.hotspotX;
+    int cursorY = state.y - offsetY - cursor.hotspotY;
+
+    if (needUpload) {
+        D3D11_TEXTURE2D_DESC curDesc = {};
+        if (m_cursorTexture) m_cursorTexture->GetDesc(&curDesc);
+
+        if (!m_cursorTexture || curDesc.Width != static_cast<UINT>(cursor.width) || curDesc.Height != static_cast<UINT>(cursor.height)) {
+            m_cursorSRV.Reset();
+            m_cursorTexture.Reset();
+
+            D3D11_TEXTURE2D_DESC desc = {};
+            desc.Width = cursor.width;
+            desc.Height = cursor.height;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+            D3D11_SUBRESOURCE_DATA sd = {};
+            sd.pSysMem = cursor.pixels.data();
+            sd.SysMemPitch = cursor.width * 4;
+
+            if (FAILED(m_device->CreateTexture2D(&desc, &sd, &m_cursorTexture))) return false;
+            if (FAILED(m_device->CreateShaderResourceView(m_cursorTexture.Get(), nullptr, &m_cursorSRV))) return false;
+        } else {
+            m_context->UpdateSubresource(m_cursorTexture.Get(), 0, nullptr, cursor.pixels.data(), cursor.width * 4, 0);
+        }
     }
 
     D3D11_MAPPED_SUBRESOURCE mapped;

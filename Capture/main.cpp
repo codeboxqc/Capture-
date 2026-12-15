@@ -65,7 +65,27 @@ char g_currentTimerDisplay[64] = "00:00:00";
 bool g_scheduleActive = false;
 
 // === NEW: Quality Presets ===
-int g_qualityPreset = 0;  // 0=Lossless, 1=High, 2=Medium, 3=Low
+// 0=True Lossless (QP 0), 1=Visually Lossless (CQP 15), 2=Near-Lossless (CQP 19), 3=Balanced (CQP 23)
+int g_qualityPreset = 1;
+
+// === WYSIWYG Perfect-Quality Recording Options ===
+int g_colorRangeSelection = 0;   // 0 = Full (0-255, Rec.709 PC), 1 = Limited (16-235, Rec.709 Video)
+int g_chromaSelection = 1;       // 0 = 4:4:4 Full Chroma (Pro Editors/VLC), 1 = 4:2:0 Standard (Universal WMP/Movies & TV)
+int g_containerSelection = 0;    // 0 = Crash-Safe MKV + Auto-Remux MP4, 1 = MKV Only, 2 = MP4 Direct
+bool g_keepOriginalMkv = false;  // Default false so only 1 final .mp4 file is kept after crash-safe remux
+bool g_constantFrameRate = true;
+bool g_captureSystemAudio = true;
+bool g_captureMicrophone = false;
+bool g_separateAudioTracks = true;
+int g_selectedMicIndex = 0;      // 0 = System Default Mic, 1..N = Specific Mic (index - 1)
+bool g_excludeRecorderWindow = true;
+
+#ifndef WDA_NONE
+#define WDA_NONE 0x00000000
+#endif
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
 
 // === NEW: Mouse Cursor & Click Options ===
 bool g_showMouseCursor = true;
@@ -182,18 +202,28 @@ void OpenOutputFolder() {
     ShellExecuteW(nullptr, L"open", folderPath.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-// Generate unique filename with auto-increment if file exists
+// Generate unique filename with auto-increment if file (or its .mkv/.mp4 sibling) already exists
 std::string GetUniqueFilename(const std::string& basePath) {
     std::filesystem::path path(basePath);
-
-    if (!std::filesystem::exists(path)) {
-        return basePath;  // File doesn't exist, use as-is
-    }
-
-    // File exists, need to increment
     std::filesystem::path parent = path.parent_path();
     std::string stem = path.stem().string();
     std::string ext = path.extension().string();
+
+    auto siblingConflictExists = [&](const std::filesystem::path& candidate) {
+        std::error_code ec;
+        if (std::filesystem::exists(candidate, ec)) return true;
+        std::filesystem::path mkvSib = candidate;
+        mkvSib.replace_extension(".mkv");
+        if (std::filesystem::exists(mkvSib, ec)) return true;
+        std::filesystem::path mp4Sib = candidate;
+        mp4Sib.replace_extension(".mp4");
+        if (std::filesystem::exists(mp4Sib, ec)) return true;
+        return false;
+    };
+
+    if (!siblingConflictExists(path)) {
+        return basePath;  // Neither .mkv nor .mp4 exists, use as-is
+    }
 
     // Remove existing number suffix if present (e.g., "capture_001" -> "capture")
     size_t underscorePos = stem.rfind('_');
@@ -206,7 +236,7 @@ std::string GetUniqueFilename(const std::string& basePath) {
         }
     }
 
-    // Find next available number
+    // Find next available number across both .mkv and .mp4
     int counter = 1;
     std::filesystem::path newPath;
     do {
@@ -214,7 +244,7 @@ std::string GetUniqueFilename(const std::string& basePath) {
         snprintf(numStr, sizeof(numStr), "_%03d", counter);
         newPath = parent / (baseStem + numStr + ext);
         counter++;
-    } while (std::filesystem::exists(newPath) && counter < 9999);
+    } while (siblingConflictExists(newPath) && counter < 9999);
 
     return newPath.string();
 }
@@ -408,9 +438,11 @@ public:
         DetectGPUs();
         DetectDisplays();
         DetectUSBDevices();
+        DetectMicrophones();
 
         // === NEW: Register Global Hotkeys ===
         g_mainHwnd = m_hWnd;
+        ApplyWindowCaptureAffinity(m_hWnd, g_excludeRecorderWindow);
         AddTrayIcon(m_hWnd);
 
         if (!RegisterHotKey(m_hWnd, HOTKEY_START_STOP, 0, VK_F9)) {
@@ -440,26 +472,52 @@ public:
 
 private:
     int m_currentResolution = 2; // Default 4K
-    int m_currentFps = 1;        // Default 60/120
+    int m_currentFps = 1;        // Default 60 FPS (0=Match Display Hz, 1=60, 2=30, 3=120, 4=144, 5=240)
     int m_currentCodec = 1;      // Default HEVC
 
     int m_selectedGPU = 0;
     int m_selectedDisplay = 0;
     int m_selectedUSBDevice = -1;
+    int m_selectedUSBMode = 0;
     int m_durationMinutes = 0;   // Auto-stop limit (kept for backward compatibility)
 
     std::vector<DisplayInfo> m_displayList;
     std::vector<USBDeviceInfo> m_usbDeviceList;
+    std::vector<USBCaptureDevice> m_mfUsbDevices;
+    std::vector<MicrophoneDeviceInfo> m_micDeviceList;
     std::vector<std::string> m_displayNames;
     std::vector<std::string> m_usbDeviceNames;
+    std::vector<std::string> m_micDeviceNames;
+
+    // === Small Live USB3 Preview State (Hardware Tab) ===
+    bool m_enableUsbLivePreview = true;
+    bool m_hardwareTabActive = false;
+    std::atomic<bool> m_usbScreenshotBusy{ false };
+    std::unique_ptr<SimpleUSBCapture> m_usbPreviewCapture;
+    int m_activePreviewUsbDevice = -1;
+    int m_activePreviewUsbMode = -1;
+    std::chrono::steady_clock::time_point m_nextPreviewRetryTime{};
+    ComPtr<ID3D11Texture2D> m_previewDisplayTex;
+    ComPtr<ID3D11ShaderResourceView> m_previewDisplaySRV;
+    uint32_t m_previewTexW = 0;
+    uint32_t m_previewTexH = 0;
+    uint64_t m_lastRecPreviewSeq = 0;
+    bool m_previewHasSignal = false;
+    uint64_t m_previewFrameCounter = 0;
+    std::string m_previewModeSummary;
 
     VirtualDisplayManager m_displayManager; 
     HWND m_hWnd = nullptr;
 
+    static void ApplyWindowCaptureAffinity(HWND hwnd, bool excludeFromCapture) {
+        if (!hwnd) return;
+        SetWindowDisplayAffinity(hwnd, excludeFromCapture ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+    }
+
     bool CreateMainWindow(HINSTANCE hInstance, int nCmdShow) {
         WNDCLASSEXW wc = { sizeof(WNDCLASSEXW), CS_CLASSDC, WndProc, 0L, 0L, hInstance, nullptr, nullptr, nullptr, nullptr, L"RecordingEngine", nullptr };
         ::RegisterClassExW(&wc);
-        m_hWnd = ::CreateWindowW(wc.lpszClassName, L"GPU Open Source Capture", WS_OVERLAPPEDWINDOW, 100, 100, 820, 666, nullptr, nullptr, wc.hInstance, nullptr);
+        m_hWnd = ::CreateWindowW(wc.lpszClassName, L"GPU Open Source Capture", WS_OVERLAPPEDWINDOW, 100, 80, 880, 760, nullptr, nullptr, wc.hInstance, nullptr);
         return m_hWnd != nullptr;
     }
 
@@ -505,6 +563,7 @@ private:
             const auto& displayInfo = m_displayManager.GetDisplayInfo(i);
             m_displayList.push_back(displayInfo);
             std::string displayName = displayInfo.deviceName + " (" + std::to_string(displayInfo.width) + "x" + std::to_string(displayInfo.height) + "@" + std::to_string(displayInfo.refreshRate) + "Hz, DPI " + std::to_string(static_cast<int>(displayInfo.dpiScale * 100.0f + 0.5f)) + "%)";
+            if (displayInfo.isHdrActive) displayName += " [HDR]";
             if (displayInfo.isPrimary) displayName += " [Primary]";
             m_displayNames.push_back(displayName);
         }
@@ -513,38 +572,231 @@ private:
         }
     }
 
+    void StopUSBPreview() {
+        if (m_usbPreviewCapture) {
+            m_usbPreviewCapture->Stop();
+            m_usbPreviewCapture.reset();
+        }
+        m_activePreviewUsbDevice = -1;
+        m_activePreviewUsbMode = -1;
+        m_previewHasSignal = false;
+    }
+
+    bool EnsurePreviewDisplayTexture(uint32_t width, uint32_t height) {
+        if (!g_pd3dDevice || width == 0 || height == 0) return false;
+        if (m_previewDisplayTex && m_previewDisplaySRV && m_previewTexW == width && m_previewTexH == height) {
+            return true;
+        }
+
+        m_previewDisplaySRV.Reset();
+        m_previewDisplayTex.Reset();
+
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        if (FAILED(g_pd3dDevice->CreateTexture2D(&desc, nullptr, &m_previewDisplayTex)) || !m_previewDisplayTex) {
+            return false;
+        }
+        if (FAILED(g_pd3dDevice->CreateShaderResourceView(m_previewDisplayTex.Get(), nullptr, &m_previewDisplaySRV)) || !m_previewDisplaySRV) {
+            m_previewDisplayTex.Reset();
+            return false;
+        }
+        m_previewTexW = width;
+        m_previewTexH = height;
+        return true;
+    }
+
+    void UpdateUSBPreviewLifecycle() {
+        const bool windowMinimized = (m_hWnd && IsIconic(m_hWnd));
+        const bool wantPreview = m_hardwareTabActive &&
+                                 m_enableUsbLivePreview &&
+                                 !windowMinimized &&
+                                 !m_usbScreenshotBusy.load() &&
+                                 (m_selectedUSBDevice >= 0) &&
+                                 (m_selectedUSBDevice < static_cast<int>(m_mfUsbDevices.size()));
+
+        // Tell recording engine whether UI wants recording-time preview snapshots
+        {
+            std::lock_guard<std::mutex> lock(g_engineMutex);
+            if (g_engine) {
+                g_engine->SetPreviewEnabled(g_recording && wantPreview);
+            }
+        }
+
+        if (!wantPreview) {
+            StopUSBPreview();
+            return;
+        }
+
+        // Case A: Recording is currently active -> pull downscaled live preview frames from RecordingPipeline
+        if (g_recording) {
+            StopUSBPreview(); // Never open a 2nd IMFSourceReader while recording owns the USB3 device!
+            std::vector<uint8_t> bgra;
+            uint32_t w = 0, h = 0;
+            bool gotRecPreview = false;
+            {
+                std::lock_guard<std::mutex> lock(g_engineMutex);
+                if (g_engine) {
+                    gotRecPreview = g_engine->GetLatestPreviewFrame(bgra, w, h, m_lastRecPreviewSeq);
+                }
+            }
+            if (gotRecPreview && !bgra.empty() && EnsurePreviewDisplayTexture(w, h)) {
+                ComPtr<ID3D10Multithread> mt;
+                if (SUCCEEDED(g_pd3dDevice->QueryInterface(IID_PPV_ARGS(&mt))) && mt) mt->Enter();
+                g_pd3dDeviceContext->UpdateSubresource(m_previewDisplayTex.Get(), 0, nullptr, bgra.data(), w * 4, 0);
+                if (mt) mt->Leave();
+                m_previewHasSignal = true;
+                m_previewFrameCounter++;
+                m_previewModeSummary = "LIVE RECORDING FEED";
+            }
+            return;
+        }
+
+        // Case B: Idle in Hardware tab -> run dedicated low-overhead USB3 live preview on g_pd3dDevice
+        if (!m_usbPreviewCapture ||
+            m_activePreviewUsbDevice != m_selectedUSBDevice ||
+            m_activePreviewUsbMode != m_selectedUSBMode) {
+
+            auto now = std::chrono::steady_clock::now();
+            if (!m_usbPreviewCapture &&
+                m_activePreviewUsbDevice == m_selectedUSBDevice &&
+                m_activePreviewUsbMode == m_selectedUSBMode &&
+                now < m_nextPreviewRetryTime) {
+                return;
+            }
+
+            StopUSBPreview();
+            auto previewCap = std::make_unique<SimpleUSBCapture>();
+            ComPtr<ID3D11Device> uiDevice = g_pd3dDevice;
+            if (previewCap->Initialize(m_selectedUSBDevice, uiDevice, m_selectedUSBMode) &&
+                previewCap->Start(8)) {
+                char buf[96];
+                snprintf(buf, sizeof(buf), "%ux%u @ %u FPS [%s]",
+                    previewCap->GetWidth(), previewCap->GetHeight(),
+                    previewCap->GetFPS(), previewCap->GetFormatName().c_str());
+                m_previewModeSummary = buf;
+                m_usbPreviewCapture = std::move(previewCap);
+                m_activePreviewUsbDevice = m_selectedUSBDevice;
+                m_activePreviewUsbMode = m_selectedUSBMode;
+            } else {
+                m_previewModeSummary = "Device busy or unavailable (retrying...)";
+                m_activePreviewUsbDevice = m_selectedUSBDevice;
+                m_activePreviewUsbMode = m_selectedUSBMode;
+                m_nextPreviewRetryTime = now + std::chrono::milliseconds(1500);
+                return;
+            }
+        }
+
+        if (m_usbPreviewCapture) {
+            m_previewHasSignal = m_usbPreviewCapture->HasSignal();
+            m_previewFrameCounter = m_usbPreviewCapture->GetFrameCount();
+
+            USBFrame latest;
+            if (m_usbPreviewCapture->GetLatestFrame(latest) && latest.texture) {
+                D3D11_TEXTURE2D_DESC srcDesc = {};
+                latest.texture->GetDesc(&srcDesc);
+                if (EnsurePreviewDisplayTexture(srcDesc.Width, srcDesc.Height)) {
+                    ComPtr<ID3D10Multithread> mt;
+                    if (SUCCEEDED(g_pd3dDevice->QueryInterface(IID_PPV_ARGS(&mt))) && mt) mt->Enter();
+                    g_pd3dDeviceContext->CopyResource(m_previewDisplayTex.Get(), latest.texture.Get());
+                    if (mt) mt->Leave();
+                }
+                m_usbPreviewCapture->ReturnTexture(latest.texture);
+            }
+        }
+    }
+
     void DetectUSBDevices() {
-        // The list index MUST equal the Media Foundation enumeration index used by
-        // SimpleUSBCapture::Initialize(). USBDeviceDetector merges MF + SetupAPI results and
-        // re-sorts them, so its indices do not match (caused "Invalid device index").
+        StopUSBPreview();
+
+        // Single clean Media Foundation pass so we never double-open/shutdown UVC USB3 hardware back-to-back!
         m_usbDeviceList.clear();
         m_usbDeviceNames.clear();
+        m_mfUsbDevices = SimpleUSBCapture::EnumerateDevices();
 
-        std::vector<USBDeviceInfo> detected = USBDeviceDetector::DetectUSBDevices();
-        std::vector<USBCaptureDevice> mfDevices = SimpleUSBCapture::EnumerateDevices();
-
-        for (const auto& mf : mfDevices) {
+        for (const auto& mf : m_mfUsbDevices) {
             USBDeviceInfo info;
             info.deviceName = mf.name;
+            info.vendorId = mf.vendorId;
+            info.productId = mf.productId;
             info.isVideoCapture = true;
-            info.deviceType = "Video Capture";
             info.maxWidth = mf.width;
             info.maxHeight = mf.height;
             info.maxFps = mf.fps;
-            for (const auto& d : detected) {
-                if (d.deviceName == mf.name) {
-                    info.deviceType = d.deviceType;
-                    info.vendorId = d.vendorId;
-                    info.productId = d.productId;
-                    break;
-                }
+
+            std::string lower = mf.name;
+            std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+            if (USBDeviceDetector::IsKnownCaptureCardVendor(mf.vendorId) ||
+                lower.find("usb3") != std::string::npos ||
+                lower.find("usb 3") != std::string::npos ||
+                lower.find("capture") != std::string::npos ||
+                lower.find("hdmi") != std::string::npos ||
+                lower.find("elgato") != std::string::npos ||
+                lower.find("magewell") != std::string::npos ||
+                lower.find("avermedia") != std::string::npos) {
+                info.deviceType = "USB3 / HDMI Capture";
+            } else if (lower.find("cam") != std::string::npos) {
+                info.deviceType = "Camera / Webcam";
+            } else {
+                info.deviceType = "Video Capture";
             }
+
+            char labelBuf[196];
+            snprintf(labelBuf, sizeof(labelBuf), "%s [%s - %ux%u@%u %s]",
+                info.deviceName.c_str(), info.deviceType.c_str(),
+                mf.width, mf.height, mf.fps, mf.activeFormat.c_str());
+
             m_usbDeviceList.push_back(info);
-            m_usbDeviceNames.push_back(info.deviceName + " [" + info.deviceType + "]");
+            m_usbDeviceNames.push_back(labelBuf);
         }
 
         if (m_selectedUSBDevice >= static_cast<int>(m_usbDeviceNames.size())) {
             m_selectedUSBDevice = -1;
+            m_selectedUSBMode = 0;
+        } else if (m_selectedUSBDevice >= 0) {
+            const auto& modes = m_mfUsbDevices[m_selectedUSBDevice].modes;
+            if (m_selectedUSBMode < 0 || m_selectedUSBMode >= static_cast<int>(modes.size())) {
+                m_selectedUSBMode = 0;
+            }
+        }
+    }
+
+    void DetectMicrophones() {
+        m_micDeviceList = AudioCapture::EnumerateMicrophones();
+        m_micDeviceNames.clear();
+        m_micDeviceNames.push_back("System Default Microphone (48 kHz Auto)");
+        for (const auto& mic : m_micDeviceList) {
+            std::string label = mic.name;
+            if (mic.isDefault) label += " [Default]";
+            m_micDeviceNames.push_back(label);
+        }
+        if (g_selectedMicIndex < 0 || g_selectedMicIndex >= static_cast<int>(m_micDeviceNames.size())) {
+            g_selectedMicIndex = 0;
+        }
+    }
+
+    uint32_t GetEffectiveSelectedFps() const {
+        uint32_t displayHz = 60;
+        if (m_selectedDisplay >= 0 && m_selectedDisplay < static_cast<int>(m_displayList.size())) {
+            if (m_displayList[m_selectedDisplay].refreshRate > 0) {
+                displayHz = m_displayList[m_selectedDisplay].refreshRate;
+            }
+        }
+        switch (m_currentFps) {
+        case 0: return displayHz;
+        case 1: return 60;
+        case 2: return 30;
+        case 3: return 120;
+        case 4: return 144;
+        case 5: return 240;
+        default: return 60;
         }
     }
 
@@ -680,12 +932,12 @@ private:
             ImGui::SetWindowFontScale(1.0f);
             ImGui::PopStyleColor();
 
-            ImGui::SameLine(ImGui::GetWindowWidth() - 150);
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.4f, 0.6f, 1.0f, 1.0f));
-            if (ImGui::Button("Open source github")) {
-                ShellExecuteA(nullptr, "open", "https://github.com/codeboxqc/Capture-", nullptr, nullptr, SW_SHOWNORMAL);
-            }
-            ImGui::PopStyleColor();
+           // ImGui::SameLine(ImGui::GetWindowWidth() - 150);
+           // ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.4f, 0.6f, 1.0f, 1.0f));
+           //if (ImGui::Button("Open source github")) {
+            //    ShellExecuteA(nullptr, "open", "https://github.com/codeboxqc/Capture-", nullptr, nullptr, SW_SHOWNORMAL);
+            //}
+           // ImGui::PopStyleColor();
 
             ImGui::Spacing();
             ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(0.5f, 0.1f, 0.1f, 0.8f));
@@ -742,7 +994,7 @@ private:
                         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.10f, 0.55f, 0.10f, 1.0f));
                         if (ImGui::Button("START RECORDING", buttonSize)) { StartRecording(); }
                         if (ImGui::IsItemHovered()) {
-                            ImGui::SetTooltip("* Start capturing the screen immediately.\n* Automatically minimizes the interface.\n* Shortcut: F9");
+                            ImGui::SetTooltip("* Start capturing immediately (recorder UI stays visible & excluded from capture).\n* Shortcut: F9");
                         }
                         ImGui::PopStyleColor(3);
                     }
@@ -903,18 +1155,61 @@ private:
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("* Open the directory where recordings are saved.");
 
                     ImGui::Spacing();
+                    ImGui::Separator();
                     ImGui::Spacing();
 
-                    // === Mouse Cursor Options (Moved here per user request) ===
+                    // === Clean 48 kHz Multi-Track Audio Options ===
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
-                    ImGui::Text("CURSOR OPTIONS");
+                    ImGui::Text("AUDIO & MULTI-TRACK (48 kHz LOCKED)");
+                    ImGui::PopStyleColor();
+                    ImGui::Spacing();
+
+                    ImGui::Checkbox("System Audio (48 kHz Loopback)", &g_captureSystemAudio);
+                    ImGui::SameLine(270);
+                    ImGui::Checkbox("Microphone (48 kHz Sync)", &g_captureMicrophone);
+
+                    if (g_captureMicrophone) {
+                        ImGui::SetNextItemWidth(380);
+                        if (ImGui::BeginCombo("Mic Device", m_micDeviceNames.empty() ? "Default Microphone" : m_micDeviceNames[g_selectedMicIndex].c_str())) {
+                            for (int i = 0; i < static_cast<int>(m_micDeviceNames.size()); ++i) {
+                                bool selected = (g_selectedMicIndex == i);
+                                if (ImGui::Selectable(m_micDeviceNames[i].c_str(), selected)) {
+                                    g_selectedMicIndex = i;
+                                }
+                                if (selected) ImGui::SetItemDefaultFocus();
+                            }
+                            ImGui::EndCombo();
+                        }
+                    }
+
+                    if (g_captureSystemAudio && g_captureMicrophone) {
+                        ImGui::Checkbox("Separate Multi-Track Audio (Track 1: Master Mix, Track 2: System, Track 3: Mic)", &g_separateAudioTracks);
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("* Track 1 plays both System + Mic in standard video players.\n* Tracks 2 & 3 give isolated System and Microphone stems in video editors!");
+                        }
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+
+                    // === Mouse Cursor & Stealth Window Options ===
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
+                    ImGui::Text("CURSOR & WINDOW VISIBILITY");
                     ImGui::PopStyleColor();
                     ImGui::Spacing();
 
                     ImGui::Checkbox("Show Mouse Cursor", &g_showMouseCursor);
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("* Capture the system mouse cursor in the recording.");
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("* Capture the system mouse cursor 1:1 in the recording.");
+                    ImGui::SameLine(270);
+                    if (ImGui::Checkbox("Hide Recorder UI from Capture", &g_excludeRecorderWindow)) {
+                        ApplyWindowCaptureAffinity(m_hWnd, g_excludeRecorderWindow);
+                    }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("* Excludes this control panel window from screen recordings & screenshots (WYSIWYG clean desktop).");
+
                     ImGui::Checkbox("Highlight Cursor (Yellow Circle)", &g_highlightCursor);
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("* Draw a prominent circle around the cursor for presentations.");
+                    ImGui::SameLine(270);
                     ImGui::Checkbox("Show Click Animation", &g_showClickAnimation);
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("* Animate cursor clicks to visually indicate mouse inputs.");
 
@@ -924,53 +1219,61 @@ private:
                 // --- TAB 2: ENCODING SETTINGS ---
                 if (ImGui::BeginTabItem("  Encoding  ")) {
                     ImGui::Spacing();
-                    ImGui::Spacing();
 
-                    // === NEW: Quality Preset ===
+                    // === 1. WYSIWYG CQP / CRF Quality Preset ===
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
-                    ImGui::Text("QUALITY PRESET");
+                    ImGui::Text("QUALITY PRESET (CQP / CRF)");
                     ImGui::PopStyleColor();
-                    ImGui::Spacing();
-                    const char* qualityPresets[] = { "Lossless (Perfect)", "High (QP 5)", "Medium (QP 15)", "Low (QP 25)" };
-                    ImGui::SetNextItemWidth(250);
+                    const char* qualityPresets[] = {
+                        "True Lossless (QP 0 - Bit-Exact Pixel Perfect)",
+                        "Visually Lossless (CQP/CRF 15 - Indistinguishable, Recommended)",
+                        "Near-Lossless (CQP/CRF 19 - Crisp Quality, Compact File)",
+                        "Balanced High (CQP/CRF 23 - Small File Size)"
+                    };
+                    ImGui::SetNextItemWidth(460);
                     if (ImGui::Combo("##Quality", &g_qualityPreset, qualityPresets, IM_ARRAYSIZE(qualityPresets))) {
-                        // Quality preset descriptions
                         switch (g_qualityPreset) {
-                        case 0: g_statusMessage = "Lossless: Perfect quality, large files"; break;
-                        case 1: g_statusMessage = "High: Excellent quality, smaller files"; break;
-                        case 2: g_statusMessage = "Medium: Good quality, balanced size"; break;
-                        case 3: g_statusMessage = "Low: Smaller files, visible compression"; break;
+                        case 0: SetStatus("True Lossless (QP 0): Mathematical pixel perfection, largest files"); break;
+                        case 1: SetStatus("Visually Lossless (CQP 15): Indistinguishable from live screen"); break;
+                        case 2: SetStatus("Near-Lossless (CQP 19): Razor-sharp quality with compact file size"); break;
+                        case 3: SetStatus("Balanced (CQP 23): High efficiency for long recordings"); break;
                         }
                     }
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("* Choose the visual quality of the output video.\n* Higher quality uses more storage space.");
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1.0f));
-                    ImGui::Text("Lossless recommended for screen recording");
-                    ImGui::PopStyleColor();
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("* Uses Constant Quantization Parameter (CQP/CRF) instead of CBR:\n  never wastes bitrate on static frames and never starves fast motion.");
+                    }
 
                     ImGui::Spacing();
+                    ImGui::Separator();
                     ImGui::Spacing();
 
-                    // Resolution (Auto-detected from source)
+                    // === 2. Resolution & 1:1 DPI Scaling Check ===
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
-                    ImGui::Text("RESOLUTION");
+                    ImGui::Text("NATIVE 1:1 RESOLUTION & SCALING");
                     ImGui::PopStyleColor();
-                    ImGui::Spacing();
 
-                    // Show auto-detected resolution based on selected source
                     std::string resolutionText = "Auto-detect from source";
-                    if (m_selectedUSBDevice >= 0 && m_selectedUSBDevice < (int)m_usbDeviceList.size()) {
-                        // USB device selected - show its native resolution
-                        const auto& usb = m_usbDeviceList[m_selectedUSBDevice];
-                        char buf[64];
-                        snprintf(buf, sizeof(buf), "USB: %ux%u @ %uHz (Auto)", usb.maxWidth, usb.maxHeight, usb.maxFps);
+                    const DisplayInfo* activeDisp = nullptr;
+                    if (m_selectedUSBDevice >= 0 && m_selectedUSBDevice < (int)m_mfUsbDevices.size()) {
+                        const auto& usb = m_mfUsbDevices[m_selectedUSBDevice];
+                        uint32_t uw = usb.width, uh = usb.height, ufps = usb.fps;
+                        std::string ufmt = usb.activeFormat;
+                        if (m_selectedUSBMode >= 0 && m_selectedUSBMode < static_cast<int>(usb.modes.size())) {
+                            uw = usb.modes[m_selectedUSBMode].width;
+                            uh = usb.modes[m_selectedUSBMode].height;
+                            ufps = usb.modes[m_selectedUSBMode].fps;
+                            ufmt = usb.modes[m_selectedUSBMode].formatName;
+                        }
+                        char buf[128];
+                        snprintf(buf, sizeof(buf), "USB3 1:1 Native: %ux%u @ %u FPS [%s]", uw, uh, ufps, ufmt.c_str());
                         resolutionText = buf;
                     }
                     else if (m_selectedDisplay >= 0 && m_selectedDisplay < (int)m_displayList.size()) {
-                        // Display selected - show its resolution
-                        const auto& display = m_displayList[m_selectedDisplay];
-                        char buf[64];
-                        snprintf(buf, sizeof(buf), "%dx%d @ %dHz (Auto)",
-                            display.width, display.height, display.refreshRate);
+                        activeDisp = &m_displayList[m_selectedDisplay];
+                        char buf[128];
+                        snprintf(buf, sizeof(buf), "1:1 Physical Pixels: %ux%u @ %uHz (OS Scale: %d%%)",
+                            activeDisp->width, activeDisp->height, activeDisp->refreshRate,
+                            static_cast<int>(activeDisp->dpiScale * 100.0f + 0.5f));
                         resolutionText = buf;
                     }
 
@@ -978,47 +1281,125 @@ private:
                     ImGui::Text("%s", resolutionText.c_str());
                     ImGui::PopStyleColor();
 
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1.0f));
-                    ImGui::Text("(Always matches source device)");
-                    ImGui::PopStyleColor();
+                    if (activeDisp) {
+                        if (activeDisp->isIntegerDpiScale) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.85f, 0.5f, 1.0f));
+                            ImGui::Text("Sharpness Check: Integer OS scaling (%d%%) - zero fractional UI scaling blur.",
+                                static_cast<int>(activeDisp->dpiScale * 100.0f + 0.5f));
+                            ImGui::PopStyleColor();
+                        } else {
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.75f, 0.25f, 1.0f));
+                            ImGui::TextWrapped("Tip: Windows display scaling is %d%% (fractional). Capture records exact physical pixels, or set Windows scaling to 100%%/200%% for sharpest app text.",
+                                static_cast<int>(activeDisp->dpiScale * 100.0f + 0.5f));
+                            ImGui::PopStyleColor();
+                        }
+                    }
 
                     ImGui::Spacing();
+                    ImGui::Separator();
                     ImGui::Spacing();
 
-                    // Frame Rate
+                    // === 3. Color Accuracy (Rec. 709, Full Range 0-255, 4:4:4 Chroma, HDR Calibration) ===
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
-                    ImGui::Text("FRAME RATE");
+                    ImGui::Text("COLOR ACCURACY & CHROMA (REC. 709)");
                     ImGui::PopStyleColor();
-                    ImGui::Spacing();
-                    const char* frameRates[] = { "60 FPS", "120 FPS", "144 FPS", "240 FPS" };
-                    ImGui::SetNextItemWidth(250);
-                    ImGui::Combo("##FPS", &m_currentFps, frameRates, IM_ARRAYSIZE(frameRates));
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("* Sets the target recording frame rate.\n* Higher FPS creates smoother videos but uses more resources.");
+
+                    const char* colorRanges[] = {
+                        "Full Color Range (0-255, Rec. 709) - True PC Contrast, No Gray Blacks",
+                        "Limited Color Range (16-235, Rec. 709) - Broadcast / Legacy TV"
+                    };
+                    ImGui::SetNextItemWidth(460);
+                    ImGui::Combo("Color Range", &g_colorRangeSelection, colorRanges, IM_ARRAYSIZE(colorRanges));
+
+                    const char* chromaModes[] = {
+                        "4:4:4 Full Chroma (Pro Editors / VLC - Crisp Colored IDE Text)",
+                        "4:2:0 Standard Chroma (Recommended - Plays in Windows Media Player & All Apps)"
+                    };
+                    ImGui::SetNextItemWidth(460);
+                    ImGui::Combo("Chroma Format", &g_chromaSelection, chromaModes, IM_ARRAYSIZE(chromaModes));
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("* 4:2:0 plays natively in Windows Media Player, Movies & TV, browsers, and editors.\n* 4:4:4 preserves uncompressed RGB text chroma for VLC / DaVinci Resolve / Premiere.");
+                    }
+
+                    if (activeDisp && activeDisp->isHdrActive) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.75f, 0.25f, 1.0f));
+                        ImGui::TextWrapped("HDR Desktop Detected (SDR White: %.0f nits): Auto-calibrating scRGB -> sRGB Rec.709. For purest native SDR capture, turn off Windows HDR while recording.",
+                            activeDisp->sdrWhiteNits);
+                        ImGui::PopStyleColor();
+                    }
 
                     ImGui::Spacing();
+                    ImGui::Separator();
                     ImGui::Spacing();
 
-                    // Codec
+                    // === 4. Smooth Motion, Cadence & Codec ===
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
-                    ImGui::Text("CODEC");
+                    ImGui::Text("FRAME RATE, CFR SYNC & CODEC");
                     ImGui::PopStyleColor();
-                    ImGui::Spacing();
-                    const char* codecs[] = { "H.264 (AVC)", "H.265 (HEVC)", "AV1" };
-                    ImGui::SetNextItemWidth(250);
-                    ImGui::Combo("##Codec", &m_currentCodec, codecs, IM_ARRAYSIZE(codecs));
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("* Select the video encoding format.\n* HEVC is recommended for most uses.\n* H.264 offers maximum compatibility.");
+
+                    const char* frameRates[] = {
+                        "Match Display Refresh Rate (1:1 Native Hz)",
+                        "60 FPS (Recommended Smooth UI & Video)",
+                        "30 FPS (Tutorials & Static Presentations)",
+                        "120 FPS (High Refresh)",
+                        "144 FPS",
+                        "240 FPS"
+                    };
+                    ImGui::SetNextItemWidth(340);
+                    ImGui::Combo("Frame Rate", &m_currentFps, frameRates, IM_ARRAYSIZE(frameRates));
+                    ImGui::SameLine();
+                    ImGui::Checkbox("Constant Frame Rate (CFR)", &g_constantFrameRate);
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("* Locks video frames to an exact sub-millisecond CFR grid so audio never drifts in editors.");
+                    }
+
+                    if (activeDisp && activeDisp->refreshRate > 0) {
+                        uint32_t targetFps = GetEffectiveSelectedFps();
+                        uint32_t hz = activeDisp->refreshRate;
+                        if (hz >= targetFps && (hz % targetFps == 0)) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.85f, 0.5f, 1.0f));
+                            ImGui::Text("Motion Cadence: %uHz display is an exact %ux multiple of %u FPS (tear-free pacing).",
+                                hz, hz / targetFps, targetFps);
+                            ImGui::PopStyleColor();
+                        } else if (hz < targetFps) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.75f, 0.25f, 1.0f));
+                            ImGui::Text("Note: %u FPS exceeds display %uHz; will auto-cap to %u FPS.", targetFps, hz, hz);
+                            ImGui::PopStyleColor();
+                        } else {
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.75f, 0.25f, 1.0f));
+                            ImGui::TextWrapped("Cadence Tip: Display is %uHz while recording %u FPS. Select 'Match Display Refresh Rate' or set monitor to 60Hz/120Hz for even frame cadence.",
+                                hz, targetFps);
+                            ImGui::PopStyleColor();
+                        }
+                    }
+
+                    const char* codecs[] = { "H.264 (AVC)", "H.265 (HEVC - Recommended)", "AV1" };
+                    ImGui::SetNextItemWidth(340);
+                    ImGui::Combo("Video Codec", &m_currentCodec, codecs, IM_ARRAYSIZE(codecs));
 
                     ImGui::Spacing();
+                    ImGui::Separator();
                     ImGui::Spacing();
 
-                    // RAM Buffer
+                    // === 5. Container Crash-Safety & Lossless MP4 Remux ===
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
-                    ImGui::Text("RAM BUFFER");
+                    ImGui::Text("CONTAINER & CRASH-SAFE REMUX");
                     ImGui::PopStyleColor();
+
+                    const char* containers[] = {
+                        "Record Crash-Safe .MKV -> Auto-Remux to .MP4 (Instant, Zero Quality Loss)",
+                        "MKV Only (.mkv - Crash-Safe Matroska)",
+                        "MP4 Direct (.mp4)"
+                    };
+                    ImGui::SetNextItemWidth(460);
+                    ImGui::Combo("Container", &g_containerSelection, containers, IM_ARRAYSIZE(containers));
+                    if (g_containerSelection == 0) {
+                        ImGui::Checkbox("Keep original .mkv backup after creating .mp4", &g_keepOriginalMkv);
+                    }
+
                     ImGui::Spacing();
                     ImGui::SetNextItemWidth(300);
-                    ImGui::SliderFloat("##RAMBuffer", &g_ramBufferSizeGB, 1.0f, 16.0f, "%.1f GB");
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("* Allocate RAM to buffer frames before encoding.\n* Higher values prevent frame drops during spikes.\n* Requires sufficient system RAM.");
+                    ImGui::SliderFloat("RAM Frame Buffer", &g_ramBufferSizeGB, 1.0f, 16.0f, "%.1f GB");
 
                     ImGui::EndTabItem();
                 }
@@ -1066,16 +1447,25 @@ private:
 
 
                 // --- TAB 4: HARDWARE SELECTION ---
-                if (ImGui::BeginTabItem("  Hardware  ")) {
+                bool hardwareTabOpen = ImGui::BeginTabItem("  Hardware  ");
+                m_hardwareTabActive = hardwareTabOpen;
+                if (hardwareTabOpen) {
                     ImGui::Spacing();
 
                     // GPU Selection
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
                     ImGui::Text("GPU SELECTION");
                     ImGui::PopStyleColor();
-                    ImGui::Spacing();
+                    ImGui::SameLine(ImGui::GetWindowWidth() - 160);
+                    if (ImGui::Button("Refresh Hardware", ImVec2(140, 0))) {
+                        StopUSBPreview();
+                        DetectGPUs();
+                        DetectDisplays();
+                        DetectUSBDevices();
+                        DetectMicrophones();
+                    }
 
-                    if (ImGui::BeginListBox("##GPUs", ImVec2(-1, 60))) {
+                    if (ImGui::BeginListBox("##GPUs", ImVec2(-1, 52))) {
                         for (size_t i = 0; i < g_availableGPUs.size(); i++) {
                             const bool isSelected = (m_selectedGPU == (int)i);
                             std::string gpuLabel = WStringToString(g_availableGPUs[i].name) + " (Score: " + std::to_string((int)g_availableGPUs[i].performanceScore) + ")";
@@ -1092,28 +1482,27 @@ private:
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
                     ImGui::Text("DISPLAY SELECTION");
                     ImGui::PopStyleColor();
-                    ImGui::SameLine(ImGui::GetWindowWidth() - 160);
-                    if (ImGui::Button("Refresh Hardware", ImVec2(140, 0))) {
-                        DetectGPUs();
-                        DetectDisplays();
-                        m_usbDeviceList.clear();
-                        m_usbDeviceNames.clear();
-                        DetectUSBDevices();
+                    if (m_selectedUSBDevice >= 0) {
+                        ImGui::SameLine();
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.75f, 0.25f, 1.0f));
+                        ImGui::Text("(USB3 Capture active below - click a display to switch back)");
+                        ImGui::PopStyleColor();
                     }
-                    ImGui::Spacing();
 
-                    if (ImGui::BeginListBox("##Displays", ImVec2(-1, 60))) {
+                    if (ImGui::BeginListBox("##Displays", ImVec2(-1, 52))) {
                         for (size_t i = 0; i < m_displayNames.size(); i++) {
-                            const bool isSelected = (m_selectedDisplay == (int)i);
-                            if (ImGui::Selectable(m_displayNames[i].c_str(), isSelected)) m_selectedDisplay = static_cast<int>(i);
+                            const bool isSelected = (m_selectedUSBDevice < 0) && (m_selectedDisplay == (int)i);
+                            if (ImGui::Selectable(m_displayNames[i].c_str(), isSelected)) {
+                                m_selectedDisplay = static_cast<int>(i);
+                                if (m_selectedUSBDevice >= 0) {
+                                    m_selectedUSBDevice = -1;
+                                    StopUSBPreview();
+                                }
+                            }
                         }
                         ImGui::EndListBox();
                     }
 
-                    ImGui::Spacing();
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
-                    ImGui::Text("SCREEN CAPTURE API (COMPATIBILITY)");
-                    ImGui::PopStyleColor();
                     const char* captureApis[] = {
                         "Auto (Recommended: DXGI -> WGC -> GDI Fallback)",
                         "DXGI Desktop Duplication (Hardware Zero-Copy)",
@@ -1121,20 +1510,157 @@ private:
                         "Win32 GDI BitBlt (Universal Software Fallback)"
                     };
                     ImGui::SetNextItemWidth(380);
-                    ImGui::Combo("##CaptureAPI", &g_captureBackendSelection, captureApis, IM_ARRAYSIZE(captureApis));
-                    if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("* Auto automatically selects the fastest compatible capture method\n  and falls back seamlessly on hybrid laptops, VMs, or restricted desktops.");
+                    ImGui::Combo("Screen API", &g_captureBackendSelection, captureApis, IM_ARRAYSIZE(captureApis));
+
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+
+                    // USB Device Selection + Small Live Preview!
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
+                    ImGui::Text("USB3 / HDMI CAPTURE DEVICES");
+                    ImGui::PopStyleColor();
+                    if (m_selectedUSBDevice >= 0) {
+                        ImGui::SameLine();
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.3f, 0.95f, 0.4f, 1.0f));
+                        ImGui::Text("[ACTIVE RECORDING SOURCE]");
+                        ImGui::PopStyleColor();
+                    }
+
+                    if (!m_usbDeviceNames.empty()) {
+                        if (ImGui::BeginListBox("##USBDevices", ImVec2(-1, 52))) {
+                            for (size_t i = 0; i < m_usbDeviceNames.size(); i++) {
+                                const bool isSelected = (m_selectedUSBDevice == (int)i);
+                                if (ImGui::Selectable(m_usbDeviceNames[i].c_str(), isSelected)) {
+                                    if (m_selectedUSBDevice != static_cast<int>(i)) {
+                                        m_selectedUSBDevice = static_cast<int>(i);
+                                        m_selectedUSBMode = 0; // Reset to best 16:9 60fps mode for newly selected device
+                                        m_previewDisplaySRV.Reset();
+                                        m_previewDisplayTex.Reset();
+                                        m_previewTexW = 0;
+                                        m_previewTexH = 0;
+                                        m_nextPreviewRetryTime = {};
+                                    }
+                                }
+                            }
+                            ImGui::EndListBox();
+                        }
+
+                        // === SMALL LIVE PREVIEW & USB MODE PICKER WHEN HARDWARE IS SELECTED ===
+                        if (m_selectedUSBDevice >= 0 && m_selectedUSBDevice < static_cast<int>(m_mfUsbDevices.size())) {
+                            const auto& selectedUsb = m_mfUsbDevices[m_selectedUSBDevice];
+
+                            ImGui::Spacing();
+                            const float previewBoxW = 272.0f;
+                            const float previewBoxH = 153.0f; // 16:9 compact monitor preview
+
+                            ImGui::BeginGroup();
+                            {
+                                ImVec4 borderCol = m_previewHasSignal
+                                    ? ImVec4(0.20f, 0.85f, 0.35f, 0.90f)
+                                    : ImVec4(0.85f, 0.55f, 0.15f, 0.80f);
+                                ImGui::PushStyleColor(ImGuiCol_Border, borderCol);
+                                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.03f, 0.03f, 0.03f, 1.0f));
+                                ImGui::BeginChild("##UsbLivePreviewBox", ImVec2(previewBoxW, previewBoxH), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+
+                                if (m_enableUsbLivePreview && m_previewDisplaySRV && m_previewTexW > 0 && m_previewTexH > 0) {
+                                    float availW = ImGui::GetContentRegionAvail().x;
+                                    float availH = ImGui::GetContentRegionAvail().y;
+                                    float srcAspect = static_cast<float>(m_previewTexW) / static_cast<float>(m_previewTexH);
+                                    float drawW = availW;
+                                    float drawH = drawW / srcAspect;
+                                    if (drawH > availH) {
+                                        drawH = availH;
+                                        drawW = drawH * srcAspect;
+                                    }
+                                    ImVec2 curPos = ImGui::GetCursorPos();
+                                    ImGui::SetCursorPos(ImVec2(curPos.x + (availW - drawW) * 0.5f, curPos.y + (availH - drawH) * 0.5f));
+                                    ImGui::Image((ImTextureID)(intptr_t)m_previewDisplaySRV.Get(), ImVec2(drawW, drawH));
+                                } else {
+                                    const char* msg = !m_enableUsbLivePreview
+                                        ? "Live Preview Paused"
+                                        : "Waiting for USB3 / HDMI Signal...";
+                                    ImVec2 textSz = ImGui::CalcTextSize(msg);
+                                    ImGui::SetCursorPos(ImVec2(
+                                        std::max(8.0f, (previewBoxW - textSz.x) * 0.5f),
+                                        std::max(8.0f, (previewBoxH - textSz.y) * 0.5f)));
+                                    ImGui::TextDisabled("%s", msg);
+                                }
+
+                                ImGui::EndChild();
+                                ImGui::PopStyleColor(2);
+                            }
+                            ImGui::EndGroup();
+
+                            ImGui::SameLine(0.0f, 14.0f);
+
+                            // Right-hand controls next to the small Live Preview
+                            ImGui::BeginGroup();
+                            {
+                                if (!m_enableUsbLivePreview) {
+                                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.7f, 0.7f, 0.7f, 1.0f));
+                                    ImGui::Text("Preview Paused");
+                                    ImGui::PopStyleColor();
+                                } else if (m_previewHasSignal) {
+                                    ImGui::PushStyleColor(ImGuiCol_Text, g_recording ? ImVec4(1.0f, 0.35f, 0.35f, 1.0f) : ImVec4(0.3f, 0.95f, 0.4f, 1.0f));
+                                    ImGui::Text(g_recording ? "REC LIVE: %s" : "LIVE SIGNAL: %s", m_previewModeSummary.c_str());
+                                    ImGui::PopStyleColor();
+                                } else {
+                                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.75f, 0.25f, 1.0f));
+                                    ImGui::Text("Connecting / Check HDMI Input (%s)",
+                                        m_previewModeSummary.empty() ? "Initializing..." : m_previewModeSummary.c_str());
+                                    ImGui::PopStyleColor();
+                                }
+
+                                // USB3 Resolution / FPS / Format Mode Selector
+                                if (!selectedUsb.modes.empty()) {
+                                    if (m_selectedUSBMode < 0 || m_selectedUSBMode >= static_cast<int>(selectedUsb.modes.size())) {
+                                        m_selectedUSBMode = 0;
+                                    }
+                                    ImGui::Text("USB3 Format / Resolution:");
+                                    ImGui::SetNextItemWidth(std::min(340.0f, ImGui::GetContentRegionAvail().x));
+                                    if (ImGui::BeginCombo("##UsbVideoMode", selectedUsb.modes[m_selectedUSBMode].description.c_str())) {
+                                        for (int m = 0; m < static_cast<int>(selectedUsb.modes.size()); ++m) {
+                                            bool isSel = (m_selectedUSBMode == m);
+                                            std::string modeLabel = selectedUsb.modes[m].description;
+                                            if (m == 0) modeLabel += " (Recommended)";
+                                            if (ImGui::Selectable(modeLabel.c_str(), isSel)) {
+                                                if (m_selectedUSBMode != m) {
+                                                    m_selectedUSBMode = m;
+                                                    m_nextPreviewRetryTime = {};
+                                                }
+                                            }
+                                            if (isSel) ImGui::SetItemDefaultFocus();
+                                        }
+                                        ImGui::EndCombo();
+                                    }
+                                }
+
+                                ImGui::Spacing();
+                                ImGui::Checkbox("Enable Live Preview", &m_enableUsbLivePreview);
+                                ImGui::SameLine();
+                                if (ImGui::Button("Use Display Instead", ImVec2(150, 0))) {
+                                    m_selectedUSBDevice = -1;
+                                    StopUSBPreview();
+                                }
+                            }
+                            ImGui::EndGroup();
+                        }
+                    }
+                    else {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1.0f));
+                        ImGui::Text("No USB capture devices detected (connect USB3 capture card and click Refresh Hardware)");
+                        ImGui::PopStyleColor();
                     }
 
                     ImGui::Spacing();
                     ImGui::Separator();
                     ImGui::Spacing();
 
-                    // Camera Options
+                    // Camera Options (Compact at bottom of Hardware tab)
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
-                    ImGui::Text("CAMERA STREAM (IP / URL)");
+                    ImGui::Text("NETWORK CAMERA STREAM (IP / RTSP URL)");
                     ImGui::PopStyleColor();
-                    ImGui::Spacing();
 
                     static char cameraUrl[256] = "";
                     static bool initCameraUrl = true;
@@ -1144,39 +1670,8 @@ private:
                     }
 
                     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-                    if (ImGui::InputTextWithHint("##CameraUrl", "rtsp://admin:12345@192.168.1.100:554/stream", cameraUrl, IM_ARRAYSIZE(cameraUrl))) {
+                    if (ImGui::InputTextWithHint("##CameraUrl", "Optional: rtsp://admin:12345@192.168.1.100:554/stream (overrides USB/Display)", cameraUrl, IM_ARRAYSIZE(cameraUrl))) {
                         g_settings.cameraUrl = cameraUrl;
-                    }
-                    
-                    ImGui::Spacing();
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
-                    ImGui::TextWrapped("If URL is provided, it overrides USB/Display capture modes.");
-                    ImGui::PopStyleColor();
-
-                    ImGui::Spacing();
-                    ImGui::Separator();
-                    ImGui::Spacing();
-
-                    // USB Device Selection
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
-                    ImGui::Text("USB CAPTURE DEVICES");
-                    ImGui::PopStyleColor();
-                    ImGui::Spacing();
-
-                    if (!m_usbDeviceNames.empty()) {
-                        if (ImGui::BeginListBox("##USBDevices", ImVec2(-1, 60))) {
-                            for (size_t i = 0; i < m_usbDeviceNames.size(); i++) {
-                                const bool isSelected = (m_selectedUSBDevice == (int)i);
-                                if (ImGui::Selectable(m_usbDeviceNames[i].c_str(), isSelected)) m_selectedUSBDevice = static_cast<int>(i);
-                            }
-                            ImGui::EndListBox();
-                        }
-                        if (ImGui::Button("Clear Selection", ImVec2(120, 0))) { m_selectedUSBDevice = -1; }
-                    }
-                    else {
-                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1.0f));
-                        ImGui::Text("No USB capture devices detected");
-                        ImGui::PopStyleColor();
                     }
 
                     ImGui::EndTabItem();
@@ -1287,13 +1782,20 @@ private:
                         ImGui::Spacing();
 
                         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
-                        ImGui::Text("ACTIVE CAPTURE & ENCODER PIPELINE");
+                        ImGui::Text("ACTIVE WYSIWYG CAPTURE & ENCODER PIPELINE");
                         ImGui::PopStyleColor();
                         ImGui::Text("Capture Backend: %s", g_metrics.activeCaptureBackend.c_str());
-                        ImGui::Text("Video Encoder: %s", g_metrics.activeEncoderName.c_str());
-                        ImGui::Text("Encoded Frames: %u  |  Dropped: %u  |  Written: %.2f MB",
+                        ImGui::Text("Video Encoder: %s  |  Format: %s", g_metrics.activeEncoderName.c_str(), g_metrics.activePixelFormat.c_str());
+                        ImGui::Text("Color Space: %s  |  Audio Tracks: %u (48 kHz)", g_metrics.activeColorRange.c_str(), g_metrics.activeAudioTracks);
+                        ImGui::Text("Encoded Frames: %u  |  Dropped: %u  |  Written: %.2f MB (%.1f FPS)",
                             g_metrics.encodedFrames, g_metrics.droppedFrames,
-                            static_cast<double>(g_metrics.totalBytesWritten) / (1024.0 * 1024.0));
+                            static_cast<double>(g_metrics.totalBytesWritten) / (1024.0 * 1024.0),
+                            g_metrics.encodeFPS);
+                        if (!g_metrics.lastRemuxedMp4Path.empty()) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.4f, 0.9f, 0.4f, 1.0f));
+                            ImGui::Text("Last Lossless MP4 Remux: %s", g_metrics.lastRemuxedMp4Path.c_str());
+                            ImGui::PopStyleColor();
+                        }
                     }
 
                     ImGui::EndTabItem();
@@ -1356,7 +1858,7 @@ private:
                     ImGui::PopStyleColor();
                     ImGui::Spacing();
                     
-                    ImGui::TextWrapped("This software is provided as freeware. If you find it useful, consider buying me a coffee!");
+                    //ImGui::TextWrapped("This software is provided as freeware. If you find it useful, consider buying me a coffee!");
                     ImGui::Spacing();
                     ImGui::Separator();
                     ImGui::Spacing();
@@ -1370,9 +1872,11 @@ private:
                         "* Capture only runs when explicitly started by the user (Start Recording / F9 or Take Screenshot / F10, or user-activated schedule) and displays a live [REC] status indicator."
                     );
                     ImGui::Spacing();
+                    /*
                     if (ImGui::Button("Buy Me A Coffee", ImVec2(200, 40))) {
                         ShellExecuteA(nullptr, "open", "https://buymeacoffee.com/www.nutz.club", nullptr, nullptr, SW_SHOWNORMAL);
                     }
+                    */
                     if (ImGui::IsItemHovered()) {
                         ImGui::BeginTooltip();
                         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.2f, 0.2f, 1.0f));
@@ -1396,6 +1900,9 @@ ImGui::EndTabBar();
             }
             ImGui::End();
         }
+
+        // Start/stop/refresh USB3 live preview stream based on active tab, selection, and recording state
+        UpdateUSBPreviewLifecycle();
 
         ImGui::Render();
         const float clear_color[4] = { 0.04f, 0.04f, 0.04f, 1.0f };
@@ -1422,11 +1929,18 @@ ImGui::EndTabBar();
         g_settings.gpuIndex = m_selectedGPU;
         g_settings.displayIndex = m_selectedDisplay;
         g_settings.usbDeviceIndex = m_selectedUSBDevice;
+        g_settings.usbModeIndex = m_selectedUSBMode;
         g_settings.captureBackend = static_cast<CaptureBackend>(g_captureBackendSelection);
         g_settings.showMouseCursor = g_showMouseCursor;
         g_settings.highlightCursor = g_highlightCursor;
         g_settings.cursorHighlightRadius = g_cursorHighlightRadius;
         engine->UpdateSettings(g_settings);
+
+        // Release standalone USB preview handle while taking a non-recording USB screenshot
+        if (!g_recording && m_selectedUSBDevice >= 0) {
+            m_usbScreenshotBusy.store(true);
+            StopUSBPreview();
+        }
 
         // Automatically use the Pictures folder for screenshots
         std::filesystem::path folderPath(GetDefaultPicturesFolderPath());
@@ -1468,8 +1982,9 @@ ImGui::EndTabBar();
         SetStatus("Capturing screenshot...");
 
         // Run in a separate thread to prevent UI hang
-        std::thread([engine, uniquePath]() {
+        std::thread([this, engine, uniquePath]() {
             bool success = engine->CaptureScreenshot(uniquePath);
+            m_usbScreenshotBusy.store(false);
 
             if (success) {
                 std::string filename = std::filesystem::path(uniquePath).filename().string();
@@ -1506,20 +2021,26 @@ ImGui::EndTabBar();
         size_t dotPos = currentPath.find_last_of('.');
         std::string basePath = (dotPos != std::string::npos) ? currentPath.substr(0, dotPos) : currentPath;
 
-        // Set extension based on codec
-        std::string ext = ".mkv";  // Default MKV container
+        // Set codec and container extension
         if (m_currentCodec == 0) {
             g_settings.codec = Codec::H264;
-            ext = ".mkv";
         }
         else if (m_currentCodec == 1) {
             g_settings.codec = Codec::H265;
-            ext = ".mkv";
         }
         else {
             g_settings.codec = Codec::AV1;
-            ext = ".mkv";
         }
+
+        if (g_containerSelection == 2) {
+            g_settings.container = ContainerFormat::MP4;
+        } else if (g_containerSelection == 1) {
+            g_settings.container = ContainerFormat::MKV;
+        } else {
+            g_settings.container = ContainerFormat::MKV_AutoRemuxMP4;
+        }
+        g_settings.keepOriginalMkvAfterRemux = g_keepOriginalMkv;
+        std::string ext = (g_settings.container == ContainerFormat::MP4) ? ".mp4" : ".mkv";
 
         currentPath = basePath + ext;
 
@@ -1538,7 +2059,12 @@ ImGui::EndTabBar();
         g_settings.gpuIndex = m_selectedGPU;
         g_settings.displayIndex = m_selectedDisplay;
         g_settings.usbDeviceIndex = m_selectedUSBDevice;
+        g_settings.usbModeIndex = m_selectedUSBMode;
         g_settings.captureBackend = static_cast<CaptureBackend>(g_captureBackendSelection);
+
+        // Release standalone USB3 preview BEFORE starting recording so RecordingPipeline gets exclusive UVC access!
+        StopUSBPreview();
+        m_lastRecPreviewSeq = 0;
 
         // Calculate duration based on mode
         if (g_recordingMode == 0) {
@@ -1572,18 +2098,24 @@ ImGui::EndTabBar();
         g_settings.ramBufferSize = static_cast<uint64_t>(g_ramBufferSizeGB * 1024.0f * 1024.0f * 1024.0f);
         g_settings.bitrate = static_cast<uint32_t>(g_bitrateMbps * 1000000.0f);
 
-        // === Pass FPS from dropdown ===
-        // frameRates[] = { "60 FPS", "120 FPS", "144 FPS", "240 FPS" }
-        switch (m_currentFps) {
-        case 0: g_settings.fps = 60; break;
-        case 1: g_settings.fps = 120; break;
-        case 2: g_settings.fps = 144; break;
-        case 3: g_settings.fps = 240; break;
-        default: g_settings.fps = 60; break;
-        }
+        // === Pass FPS & CFR settings ===
+        g_settings.matchDisplayRefreshRate = (m_currentFps == 0);
+        g_settings.fps = GetEffectiveSelectedFps();
+        g_settings.constantFrameRate = g_constantFrameRate;
 
-        // === NEW: Pass quality preset ===
+        // === Pass WYSIWYG Color, Chroma & Quality settings ===
         g_settings.qualityPreset = g_qualityPreset;
+        g_settings.colorRange = (g_colorRangeSelection == 0) ? ColorRangeMode::Full_0_255 : ColorRangeMode::Limited_16_235;
+        g_settings.chromaFormat = (g_chromaSelection == 0) ? ChromaFormat::YUV444 : ChromaFormat::YUV420;
+
+        // === Pass 48 kHz Multi-Track Audio settings ===
+        g_settings.audioSampleRate = 48000;
+        g_settings.captureAudio = g_captureSystemAudio;
+        g_settings.captureMicrophone = g_captureMicrophone;
+        g_settings.micDeviceIndex = (g_selectedMicIndex <= 0) ? -1 : (g_selectedMicIndex - 1);
+        g_settings.separateAudioTracks = g_separateAudioTracks;
+        g_settings.excludeRecorderFromCapture = g_excludeRecorderWindow;
+        ApplyWindowCaptureAffinity(m_hWnd, g_excludeRecorderWindow);
 
         // === NEW: Pass cursor options ===
         g_settings.showMouseCursor = g_showMouseCursor;
@@ -1605,9 +2137,6 @@ ImGui::EndTabBar();
             g_recording = true;
             g_recordingStartTime = std::chrono::system_clock::now();
             UpdateRecordingIndicatorState(g_mainHwnd, true);
-            if (g_mainHwnd) {
-                ShowWindow(g_mainHwnd, SW_MINIMIZE);
-            }
         }
     }
 
@@ -1625,6 +2154,9 @@ ImGui::EndTabBar();
     }
 
     void Cleanup() {
+        StopUSBPreview();
+        m_previewDisplaySRV.Reset();
+        m_previewDisplayTex.Reset();
         RemoveTrayIcon();
         {
             std::lock_guard<std::mutex> lock(g_engineMutex);
@@ -1643,7 +2175,7 @@ bool CreateDeviceD3D(HWND hWnd) {
     DXGI_SWAP_CHAIN_DESC sd = {};
     sd.BufferCount = 2; sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.OutputWindow = hWnd; sd.SampleDesc.Count = 1; sd.Windowed = TRUE; sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-    UINT createDeviceFlags = 0;
+    UINT createDeviceFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     D3D_FEATURE_LEVEL featureLevel;
     const D3D_FEATURE_LEVEL featureLevelArray[4] = {
         D3D_FEATURE_LEVEL_11_1,
@@ -1663,6 +2195,12 @@ bool CreateDeviceD3D(HWND hWnd) {
             &g_pSwapChain, &g_pd3dDevice, &featureLevel, &g_pd3dDeviceContext);
     }
     if (FAILED(hr)) return false;
+    {
+        ComPtr<ID3D10Multithread> mt;
+        if (g_pd3dDevice && SUCCEEDED(g_pd3dDevice->QueryInterface(IID_PPV_ARGS(&mt))) && mt) {
+            mt->SetMultithreadProtected(TRUE);
+        }
+    }
     CreateRenderTarget();
     return true;
 }
@@ -1708,10 +2246,30 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return ::DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
+    // Enforce Single Instance: if already running, restore and focus existing window
+    HANDLE hSingleInstanceMutex = CreateMutexW(nullptr, TRUE, L"Local\\GPUOpenSourceCapture_SingleInstance_Mutex");
+    if (!hSingleInstanceMutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existingHwnd = FindWindowW(L"RecordingEngine", nullptr);
+        if (existingHwnd) {
+            if (IsIconic(existingHwnd)) {
+                ShowWindow(existingHwnd, SW_RESTORE);
+            } else {
+                ShowWindow(existingHwnd, SW_SHOW);
+            }
+            SetForegroundWindow(existingHwnd);
+        }
+        if (hSingleInstanceMutex) {
+            CloseHandle(hSingleInstanceMutex);
+        }
+        return 0;
+    }
+
     CoInitializeEx(nullptr, COINIT_MULTITHREADED); SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     // Initialize default output path to Windows Videos folder (Must be after CoInitialize)
-    std::string videoPath = GetDefaultVideoFolderPath() + "\\capture.mkv";
+    std::string videoPath = GetDefaultVideoFolderPath() + "\\capture.mp4";
     strcpy_s(g_outputPath, sizeof(g_outputPath), videoPath.c_str());
-    RecordingApp app; int res = app.Run(hInstance, nCmdShow); CoUninitialize(); return res;
+    RecordingApp app; int res = app.Run(hInstance, nCmdShow); CoUninitialize();
+    CloseHandle(hSingleInstanceMutex);
+    return res;
 }

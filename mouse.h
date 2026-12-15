@@ -63,9 +63,11 @@ private:
     ComPtr<ID3D11BlendState> m_blendState;
     ComPtr<ID3D11Buffer> m_constantBuffer;
     
-    // Cursor texture and SRV
+    // Cursor texture and SRV (cached across frames when HCURSOR handle is unchanged)
     ComPtr<ID3D11Texture2D> m_cursorTexture;
     ComPtr<ID3D11ShaderResourceView> m_cursorSRV;
+    HCURSOR m_cachedHCursor = nullptr;
+    CursorData m_cachedCursorData;
     
     bool m_initialized = false;
     

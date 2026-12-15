@@ -10,9 +10,23 @@
 #include <windows.graphics.capture.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
+#include <mmsystem.h>
 
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "runtimeobject.lib")
+#pragma comment(lib, "winmm.lib")
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+// Windows 11 IGraphicsCaptureSession3 ABI for borderless capture (put_IsBorderRequired)
+MIDL_INTERFACE("F2CDD966-22AE-5EA1-9596-3A289344C3BE")
+IGraphicsCaptureSession3Win11 : public IInspectable {
+public:
+    virtual HRESULT STDMETHODCALLTYPE get_IsBorderRequired(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_IsBorderRequired(boolean value) = 0;
+};
 
 struct CapturedFrame {
     ComPtr<ID3D11Texture2D> texture;
@@ -80,6 +94,7 @@ public:
         m_sharedD3D11Device.As(&m_multithread);
 
         // Extract monitor geometry from DisplayInfo or IDXGIOutput or system metrics
+        m_sdrWhiteScale = 1.0f;
         if (displayInfo && displayInfo->width > 0 && displayInfo->height > 0) {
             m_targetWidth = std::max(2u, displayInfo->width & ~1u);
             m_targetHeight = std::max(2u, displayInfo->height & ~1u);
@@ -87,6 +102,7 @@ public:
             m_monitorY = displayInfo->positionY;
             m_hMonitor = displayInfo->hMonitor;
             m_displayDeviceName = displayInfo->displayName;
+            m_sdrWhiteScale = (displayInfo->sdrWhiteScale > 0.1f) ? displayInfo->sdrWhiteScale : 1.0f;
         } else if (m_targetOutput) {
             DXGI_OUTPUT_DESC outDesc = {};
             if (SUCCEEDED(m_targetOutput->GetDesc(&outDesc))) {
@@ -215,6 +231,8 @@ public:
 
     void SetShowCursor(bool show) { m_showCursor = show; }
     bool GetShowCursor() const { return m_showCursor; }
+    void SetConstantFrameRate(bool cfr) { m_constantFrameRate = cfr; }
+    bool GetConstantFrameRate() const { return m_constantFrameRate; }
 
     uint64_t GetTimestamp() const {
         return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -315,17 +333,22 @@ private:
         return false;
     }
 
-    void PushFrameToRingBuffer(ComPtr<ID3D11Texture2D> destTexture, uint32_t keyframeInterval, bool hdrMetadata = false) {
+    void PushFrameToRingBuffer(ComPtr<ID3D11Texture2D> destTexture, uint32_t keyframeInterval,
+                               bool hdrMetadata = false, uint64_t overrideTimestampUs = 0) {
         if (!destTexture) return;
 
         uint64_t currentFrameIndex = m_frameCount.fetch_add(1);
         CapturedFrame frame;
         frame.texture = destTexture;
 
-        LARGE_INTEGER qpcFreq, qpcNow;
-        QueryPerformanceFrequency(&qpcFreq);
-        QueryPerformanceCounter(&qpcNow);
-        frame.timestamp = (qpcNow.QuadPart * 1000000ULL) / qpcFreq.QuadPart;
+        if (overrideTimestampUs > 0) {
+            frame.timestamp = overrideTimestampUs;
+        } else {
+            LARGE_INTEGER qpcFreq, qpcNow;
+            QueryPerformanceFrequency(&qpcFreq);
+            QueryPerformanceCounter(&qpcNow);
+            frame.timestamp = (qpcNow.QuadPart * 1000000ULL) / qpcFreq.QuadPart;
+        }
         frame.frameIndex = static_cast<uint32_t>(currentFrameIndex);
         frame.isKeyframe = (currentFrameIndex == 0) || (currentFrameIndex % keyframeInterval == 0);
         frame.hdrMetadata = hdrMetadata;
@@ -420,19 +443,60 @@ private:
         SignalInitResult(true);
 
         const uint32_t targetFPS = (m_targetFPS > 0) ? m_targetFPS : 60;
-        const auto frameDuration = std::chrono::microseconds(1000000 / targetFPS);
-        auto nextFrameTime = std::chrono::steady_clock::now();
         const uint32_t keyframeInterval = targetFPS;
+
+        // High-resolution sub-millisecond frame pacer for tear-free Constant Frame Rate (CFR)
+        HANDLE hWaitTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!hWaitTimer) {
+            hWaitTimer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+        }
+        timeBeginPeriod(1);
+
+        LARGE_INTEGER qpcFreq;
+        QueryPerformanceFrequency(&qpcFreq);
+        LARGE_INTEGER qpcOrigin;
+        QueryPerformanceCounter(&qpcOrigin);
+        const uint64_t originUs = (static_cast<uint64_t>(qpcOrigin.QuadPart) * 1000000ULL) / static_cast<uint64_t>(qpcFreq.QuadPart);
+        uint64_t tickIndex = 0;
+        bool hasCapturedLiveDxgiFrame = false;
 
         int consecutiveDxgiRecoveries = 0;
 
         while (m_running) {
-            auto now = std::chrono::steady_clock::now();
-            if (now < nextFrameTime) {
-                std::this_thread::sleep_until(nextFrameTime);
-                now = std::chrono::steady_clock::now();
+            // Compute exact rational target timestamp in microseconds without cumulative floating/integer drift
+            uint64_t targetElapsedUs = (tickIndex * 1000000ULL) / targetFPS;
+            uint64_t targetTimestampUs = originUs + targetElapsedUs;
+
+            LARGE_INTEGER qpcNow;
+            QueryPerformanceCounter(&qpcNow);
+            uint64_t nowUs = (static_cast<uint64_t>(qpcNow.QuadPart) * 1000000ULL) / static_cast<uint64_t>(qpcFreq.QuadPart);
+
+            if (nowUs < targetTimestampUs) {
+                uint64_t remainingUs = targetTimestampUs - nowUs;
+                // Sleep via high-resolution waitable timer leaving a 350us spin margin for <0.1ms jitter
+                if (remainingUs > 450 && hWaitTimer) {
+                    LARGE_INTEGER dueTime;
+                    dueTime.QuadPart = -static_cast<LONGLONG>((remainingUs - 350) * 10ULL); // 100ns units, relative
+                    if (SetWaitableTimer(hWaitTimer, &dueTime, 0, nullptr, nullptr, FALSE)) {
+                        WaitForSingleObject(hWaitTimer, 50);
+                    }
+                }
+                // Precision spin-yield for the final sub-millisecond window
+                while (m_running) {
+                    QueryPerformanceCounter(&qpcNow);
+                    nowUs = (static_cast<uint64_t>(qpcNow.QuadPart) * 1000000ULL) / static_cast<uint64_t>(qpcFreq.QuadPart);
+                    if (nowUs >= targetTimestampUs) break;
+                    YieldProcessor();
+                }
+            } else if (nowUs > targetTimestampUs + (2000000ULL / targetFPS)) {
+                // If system stalled by >2 frames (e.g., UAC desktop switch), advance grid smoothly to current QPC
+                uint64_t elapsedSinceOrigin = (nowUs > originUs) ? (nowUs - originUs) : 0;
+                tickIndex = (elapsedSinceOrigin * targetFPS) / 1000000ULL;
+                targetTimestampUs = originUs + (tickIndex * 1000000ULL) / targetFPS;
             }
-            nextFrameTime = now + frameDuration;
+
+            const uint64_t frameOutTimestamp = m_constantFrameRate ? targetTimestampUs : 0;
+            tickIndex++;
 
             // =================================================================
             // BACKEND 1: DXGI Desktop Duplication
@@ -441,7 +505,9 @@ private:
                 ComPtr<IDXGIResource> desktopResource;
                 DXGI_OUTDUPL_FRAME_INFO frameInfo = {};
 
-                HRESULT hr = duplication ? duplication->AcquireNextFrame(16, &frameInfo, &desktopResource) : DXGI_ERROR_ACCESS_LOST;
+                // Non-blocking (0ms) poll after our precision frame pacer prevents 16ms+16.6ms = 30fps VFR drop on static screens!
+                UINT acquireTimeoutMs = hasCapturedLiveDxgiFrame ? 0u : 8u;
+                HRESULT hr = duplication ? duplication->AcquireNextFrame(acquireTimeoutMs, &frameInfo, &desktopResource) : DXGI_ERROR_ACCESS_LOST;
 
                 if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
                     if (lastDesktopTexture) {
@@ -452,7 +518,7 @@ private:
                                 ContextLockGuard ctxGuard(m_multithread);
                                 m_sharedD3D11Context->CopyResource(destTexture.Get(), lastDesktopTexture.Get());
                             }
-                            PushFrameToRingBuffer(destTexture, keyframeInterval, false);
+                            PushFrameToRingBuffer(destTexture, keyframeInterval, m_lastFrameWasHdr, frameOutTimestamp);
                         }
                     }
                     continue;
@@ -464,6 +530,7 @@ private:
                         static_cast<uint32_t>(hr), consecutiveDxgiRecoveries + 1);
 
                     duplication.Reset();
+                    hasCapturedLiveDxgiFrame = false;
                     RefreshTargetMonitorGeometry();
 
                     // Emit a live GDI frame or cached frame during recovery so the recording never freezes!
@@ -475,13 +542,13 @@ private:
                                 ContextLockGuard ctxGuard(m_multithread);
                                 m_sharedD3D11Context->CopyResource(lastDesktopTexture.Get(), fallbackTex.Get());
                             }
-                            PushFrameToRingBuffer(fallbackTex, keyframeInterval, false);
+                            PushFrameToRingBuffer(fallbackTex, keyframeInterval, false, frameOutTimestamp);
                         } else if (lastDesktopTexture) {
                             {
                                 ContextLockGuard ctxGuard(m_multithread);
                                 m_sharedD3D11Context->CopyResource(fallbackTex.Get(), lastDesktopTexture.Get());
                             }
-                            PushFrameToRingBuffer(fallbackTex, keyframeInterval, false);
+                            PushFrameToRingBuffer(fallbackTex, keyframeInterval, m_lastFrameWasHdr, frameOutTimestamp);
                         } else {
                             ReturnTexture(fallbackTex);
                         }
@@ -514,11 +581,12 @@ private:
                         }
                     }
 
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
                     continue;
                 }
 
                 consecutiveDxgiRecoveries = 0;
+                hasCapturedLiveDxgiFrame = true;
 
                 ComPtr<ID3D11Texture2D> sourceTexture;
                 hr = desktopResource.As(&sourceTexture);
@@ -532,12 +600,13 @@ private:
                     if (destTexture) {
                         bool isHdrSource = (srcDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
                                             srcDesc.Format == DXGI_FORMAT_R10G10B10A2_UNORM);
+                        m_lastFrameWasHdr = isHdrSource;
                         if (CopyOrNormalizeTexture(sourceTexture.Get(), destTexture.Get())) {
                             if (lastDesktopTexture) {
                                 ContextLockGuard ctxGuard(m_multithread);
                                 m_sharedD3D11Context->CopyResource(lastDesktopTexture.Get(), destTexture.Get());
                             }
-                            PushFrameToRingBuffer(destTexture, keyframeInterval, isHdrSource);
+                            PushFrameToRingBuffer(destTexture, keyframeInterval, isHdrSource, frameOutTimestamp);
                         } else {
                             ReturnTexture(destTexture);
                         }
@@ -564,8 +633,18 @@ private:
                     }
                 }
 
+                // Drain WGC pool to the latest presented frame so fast motion has zero 1-frame lag
                 ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame> wgcFrame;
+                ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame> newerFrame;
                 HRESULT hr = m_wgcFramePool->TryGetNextFrame(&wgcFrame);
+                if (SUCCEEDED(hr) && wgcFrame) {
+                    while (SUCCEEDED(m_wgcFramePool->TryGetNextFrame(&newerFrame)) && newerFrame) {
+                        ComPtr<ABI::Windows::Foundation::IClosable> oldClosable;
+                        if (SUCCEEDED(wgcFrame.As(&oldClosable)) && oldClosable) oldClosable->Close();
+                        wgcFrame = newerFrame;
+                        newerFrame.Reset();
+                    }
+                }
 
                 if (SUCCEEDED(hr) && wgcFrame) {
                     ABI::Windows::Graphics::SizeInt32 contentSize = {};
@@ -595,7 +674,7 @@ private:
                                             ContextLockGuard ctxGuard(m_multithread);
                                             m_sharedD3D11Context->CopyResource(lastDesktopTexture.Get(), destTexture.Get());
                                         }
-                                        PushFrameToRingBuffer(destTexture, keyframeInterval, false);
+                                        PushFrameToRingBuffer(destTexture, keyframeInterval, false, frameOutTimestamp);
                                     } else {
                                         ReturnTexture(destTexture);
                                     }
@@ -621,7 +700,7 @@ private:
                             ContextLockGuard ctxGuard(m_multithread);
                             m_sharedD3D11Context->CopyResource(destTexture.Get(), lastDesktopTexture.Get());
                         }
-                        PushFrameToRingBuffer(destTexture, keyframeInterval, false);
+                        PushFrameToRingBuffer(destTexture, keyframeInterval, false, frameOutTimestamp);
                     }
                 }
                 continue;
@@ -640,19 +719,24 @@ private:
                             ContextLockGuard ctxGuard(m_multithread);
                             m_sharedD3D11Context->CopyResource(lastDesktopTexture.Get(), destTexture.Get());
                         }
-                        PushFrameToRingBuffer(destTexture, keyframeInterval, false);
+                        PushFrameToRingBuffer(destTexture, keyframeInterval, false, frameOutTimestamp);
                     } else if (lastDesktopTexture) {
                         {
                             ContextLockGuard ctxGuard(m_multithread);
                             m_sharedD3D11Context->CopyResource(destTexture.Get(), lastDesktopTexture.Get());
                         }
-                        PushFrameToRingBuffer(destTexture, keyframeInterval, false);
+                        PushFrameToRingBuffer(destTexture, keyframeInterval, false, frameOutTimestamp);
                     } else {
                         ReturnTexture(destTexture);
                     }
                 }
                 continue;
             }
+        }
+
+        timeEndPeriod(1);
+        if (hWaitTimer) {
+            CloseHandle(hWaitTimer);
         }
 
         ShutdownWGC();
@@ -859,6 +943,12 @@ private:
             session2->put_IsCursorCaptureEnabled(false);
         }
 
+        // Disable yellow WGC capture border on Windows 11 21H2+ for true edge-to-edge WYSIWYG capture
+        ComPtr<IGraphicsCaptureSession3Win11> session3;
+        if (SUCCEEDED(m_wgcSession.As(&session3)) && session3) {
+            session3->put_IsBorderRequired(false);
+        }
+
         hr = m_wgcSession->StartCapture();
         if (FAILED(hr)) {
             spdlog::warn("WGC StartCapture failed: 0x{:08X}", static_cast<uint32_t>(hr));
@@ -1038,12 +1128,27 @@ private:
     // =========================================================================
     // GPU Format Normalizer & Resolution Scaler (HDR / 10-bit / Dynamic Resize)
     // =========================================================================
+    __declspec(align(16))
+    struct BlitParamsCB {
+        uint32_t isLinearScRGB;
+        uint32_t isExact1to1;
+        float invSdrWhiteScale;
+        float padding;
+    };
+
     bool EnsureBlitPipeline() {
-        if (m_blitVS && m_blitPS && m_blitSampler) return true;
+        if (m_blitVS && m_blitPS && m_blitSampler && m_blitParamsCB) return true;
 
         static const char* kBlitHLSL = R"(
 Texture2D srcTex : register(t0);
 SamplerState samLinear : register(s0);
+
+cbuffer BlitParams : register(b0) {
+    uint isLinearScRGB;
+    uint isExact1to1;
+    float invSdrWhiteScale;
+    float padding;
+};
 
 struct VS_OUT {
     float4 pos : SV_POSITION;
@@ -1057,13 +1162,35 @@ VS_OUT VSMain(uint id : SV_VertexID) {
     return o;
 }
 
+float3 LinearToSRGB(float3 lin) {
+    lin = max(lin, 0.0f);
+    float3 lo = lin * 12.92f;
+    float3 hi = 1.055f * pow(lin, 1.0f / 2.4f) - 0.055f;
+    return float3(
+        (lin.r <= 0.0031308f) ? lo.r : hi.r,
+        (lin.g <= 0.0031308f) ? lo.g : hi.g,
+        (lin.b <= 0.0031308f) ? lo.b : hi.b
+    );
+}
+
 float4 PSMain(VS_OUT i) : SV_TARGET {
-    float4 c = srcTex.Sample(samLinear, i.uv);
-    // Tone-map scRGB linear HDR values (>1.0) gracefully into SDR [0, 1]
-    float maxComp = max(c.r, max(c.g, c.b));
-    if (maxComp > 1.0f) {
-        c.rgb = c.rgb / (1.0f + c.rgb);
-        c.rgb = pow(max(c.rgb, 0.0f), 1.0f / 2.2f);
+    // Use exact 1:1 integer texel fetch when dimensions match so text/UI never gets bilinear blur
+    float4 c = (isExact1to1 != 0)
+        ? srcTex.Load(int3(int2(i.pos.xy), 0))
+        : srcTex.Sample(samLinear, i.uv);
+
+    if (isLinearScRGB != 0) {
+        // Normalize Windows scRGB linear light by the monitor's calibrated SDR white level
+        float3 lin = max(c.rgb * invSdrWhiteScale, 0.0f);
+        // Preserve 1:1 SDR colors below knee (0.85), smoothly roll off HDR highlights (>0.85) into [0.85, 1.0]
+        const float knee = 0.85f;
+        float peak = max(lin.r, max(lin.g, lin.b));
+        if (peak > knee) {
+            float excess = peak - knee;
+            float compressedPeak = knee + (1.0f - knee) * (excess / (excess + (1.0f - knee)));
+            lin *= (compressedPeak / peak);
+        }
+        c.rgb = LinearToSRGB(saturate(lin));
     }
     return float4(saturate(c.rgb), 1.0f);
 }
@@ -1090,6 +1217,15 @@ float4 PSMain(VS_OUT i) : SV_TARGET {
         sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
         sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         if (FAILED(m_sharedD3D11Device->CreateSamplerState(&sampDesc, &m_blitSampler))) {
+            return false;
+        }
+
+        D3D11_BUFFER_DESC cbDesc = {};
+        cbDesc.ByteWidth = sizeof(BlitParamsCB);
+        cbDesc.Usage = D3D11_USAGE_DYNAMIC;
+        cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(m_sharedD3D11Device->CreateBuffer(&cbDesc, nullptr, &m_blitParamsCB))) {
             return false;
         }
 
@@ -1131,6 +1267,16 @@ float4 PSMain(VS_OUT i) : SV_TARGET {
             return false;
         }
 
+        D3D11_MAPPED_SUBRESOURCE mappedCB = {};
+        if (SUCCEEDED(m_sharedD3D11Context->Map(m_blitParamsCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedCB))) {
+            BlitParamsCB* cb = static_cast<BlitParamsCB*>(mappedCB.pData);
+            cb->isLinearScRGB = (srcDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 1u : 0u;
+            cb->isExact1to1 = (srcDesc.Width == dstDesc.Width && srcDesc.Height == dstDesc.Height) ? 1u : 0u;
+            cb->invSdrWhiteScale = (m_sdrWhiteScale > 0.1f) ? (1.0f / m_sdrWhiteScale) : 1.0f;
+            cb->padding = 0.0f;
+            m_sharedD3D11Context->Unmap(m_blitParamsCB.Get(), 0);
+        }
+
         D3D11_VIEWPORT vp = {};
         vp.Width = static_cast<float>(dstDesc.Width);
         vp.Height = static_cast<float>(dstDesc.Height);
@@ -1141,6 +1287,7 @@ float4 PSMain(VS_OUT i) : SV_TARGET {
         m_sharedD3D11Context->RSSetViewports(1, &vp);
         m_sharedD3D11Context->VSSetShader(m_blitVS.Get(), nullptr, 0);
         m_sharedD3D11Context->PSSetShader(m_blitPS.Get(), nullptr, 0);
+        m_sharedD3D11Context->PSSetConstantBuffers(0, 1, m_blitParamsCB.GetAddressOf());
         m_sharedD3D11Context->PSSetShaderResources(0, 1, srv.GetAddressOf());
         m_sharedD3D11Context->PSSetSamplers(0, 1, m_blitSampler.GetAddressOf());
         m_sharedD3D11Context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
@@ -1157,6 +1304,7 @@ float4 PSMain(VS_OUT i) : SV_TARGET {
 
     void ShutdownBlitResources() {
         m_blitInputCopy.Reset();
+        m_blitParamsCB.Reset();
         m_blitVS.Reset();
         m_blitPS.Reset();
         m_blitSampler.Reset();
@@ -1224,6 +1372,9 @@ float4 PSMain(VS_OUT i) : SV_TARGET {
     std::atomic<uint64_t> m_droppedFrames;
 
     bool m_showCursor = true;
+    bool m_constantFrameRate = true;
+    bool m_lastFrameWasHdr = false;
+    float m_sdrWhiteScale = 1.0f;
 
     // Multi-backend selection and synchronous startup state
     CaptureBackend m_requestedBackend;
@@ -1264,6 +1415,7 @@ float4 PSMain(VS_OUT i) : SV_TARGET {
     ComPtr<ID3D11VertexShader> m_blitVS;
     ComPtr<ID3D11PixelShader> m_blitPS;
     ComPtr<ID3D11SamplerState> m_blitSampler;
+    ComPtr<ID3D11Buffer> m_blitParamsCB;
     ComPtr<ID3D11Texture2D> m_blitInputCopy;
     uint32_t m_blitInputWidth = 0;
     uint32_t m_blitInputHeight = 0;

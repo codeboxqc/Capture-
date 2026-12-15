@@ -58,6 +58,7 @@ public:
         m_cameraCapture.reset();
         m_usbAudioCapture.reset();
         m_audioCapture.reset();
+        m_micCapture.reset();
         m_encoder.reset();
         m_diskWriter.reset();
 
@@ -106,6 +107,7 @@ public:
         // This must happen BEFORE waiting for threads
         spdlog::info("Stopping audio capture immediately...");
         if (m_audioCapture) m_audioCapture->StopCapture();
+        if (m_micCapture) m_micCapture->StopCapture();
         if (m_usbAudioCapture) m_usbAudioCapture->Stop();
 
         // FIX: Wait for threads BEFORE stopping video captures
@@ -117,6 +119,9 @@ public:
 
         spdlog::info("Waiting for audio thread...");
         if (m_audioThread.joinable()) m_audioThread.join();
+
+        spdlog::info("Waiting for microphone thread...");
+        if (m_micThread.joinable()) m_micThread.join();
 
         spdlog::info("Waiting for USB audio thread...");
         if (m_usbAudioThread.joinable()) m_usbAudioThread.join();
@@ -144,7 +149,14 @@ public:
         }
 
         spdlog::info("Stopping disk writer...");
-        if (m_diskWriter) m_diskWriter->StopWriter();
+        std::string remuxedMp4;
+        if (m_diskWriter) {
+            m_diskWriter->StopWriter();
+            remuxedMp4 = m_diskWriter->GetRemuxedMp4Path();
+            if (!remuxedMp4.empty()) {
+                m_lastRemuxedMp4Path = remuxedMp4;
+            }
+        }
         if (m_mouseCapture) {
             m_mouseCapture->Shutdown();
             m_mouseCapture.reset();
@@ -157,7 +169,14 @@ public:
         m_firstVideoTimestamp = 0;
 
         spdlog::info("Recording stopped");
-        if (m_statusCallback) m_statusCallback("Recording stopped");
+        if (m_statusCallback) {
+            if (!remuxedMp4.empty()) {
+                std::string mp4Name = std::filesystem::path(remuxedMp4).filename().string();
+                m_statusCallback("Saved & lossless-remuxed: " + mp4Name);
+            } else {
+                m_statusCallback("Recording stopped");
+            }
+        }
     }
 
     bool IsRecording() const override { return m_recording; }
@@ -170,18 +189,24 @@ public:
             metrics.activeCaptureBackend = m_frameCapture->GetActiveBackendName();
             metrics.usingFallbackCapture = m_frameCapture->IsUsingFallback();
         } else if (m_isUSBCapture) {
-            metrics.activeCaptureBackend = "Media Foundation USB Capture";
+            metrics.activeCaptureBackend = m_usbCapture
+                ? ("USB3 Media Foundation [" + m_usbCapture->GetFormatName() + "]")
+                : "USB3 Media Foundation";
         } else if (m_isCameraCapture) {
             metrics.activeCaptureBackend = "FFmpeg Network/Camera Stream";
         }
         if (m_encoder) {
             metrics.encodedFrames = static_cast<uint32_t>(m_encoder->GetEncodedFrames());
             metrics.activeEncoderName = m_encoder->GetEncoderName();
+            metrics.activePixelFormat = m_encoder->GetPixelFormatDescription();
+            metrics.activeColorRange = (m_encoder->GetColorRange() == AVCOL_RANGE_JPEG) ? "Full (0-255, Rec.709)" : "Limited (16-235, Rec.709)";
             metrics.usingFallbackEncoder = m_encoder->IsUsingFallback();
         }
         if (m_diskWriter) {
             metrics.totalBytesWritten = m_diskWriter->GetBytesWritten();
+            metrics.activeAudioTracks = m_diskWriter->GetAudioTrackCount();
         }
+        metrics.lastRemuxedMp4Path = m_lastRemuxedMp4Path;
         uint64_t startUs = m_recordingStartTime.load();
         if (m_recording && startUs > 0) {
             uint64_t nowUs = GetCurrentTimestampUs();
@@ -190,6 +215,8 @@ public:
                 if (elapsedSec > 0.1) {
                     if (m_frameCapture) {
                         metrics.captureFPS = static_cast<double>(m_frameCapture->GetFrameCount()) / elapsedSec;
+                    } else if (m_usbCapture) {
+                        metrics.captureFPS = static_cast<double>(m_usbCapture->GetFrameCount()) / elapsedSec;
                     }
                     metrics.encodeFPS = static_cast<double>(metrics.encodedFrames) / elapsedSec;
                     metrics.writeSpeedMBs = (static_cast<double>(metrics.totalBytesWritten) / (1024.0 * 1024.0)) / elapsedSec;
@@ -210,6 +237,20 @@ public:
 
     void SetStatusCallback(std::function<void(const std::string&)> callback) override { m_statusCallback = callback; }
     void SetErrorCallback(std::function<void(const std::string&)> callback) override { m_errorCallback = callback; }
+
+    void SetPreviewEnabled(bool enabled) override {
+        m_previewEnabled.store(enabled);
+        if (m_usbCapture) {
+            m_usbCapture->SetPreviewCaptureEnabled(enabled);
+        }
+    }
+
+    bool GetLatestPreviewFrame(std::vector<uint8_t>& outBgra, uint32_t& outWidth, uint32_t& outHeight, uint64_t& outSequence) override {
+        if (m_recording && m_isUSBCapture && m_usbCapture) {
+            return m_usbCapture->GetLatestPreviewBGRA(outBgra, outWidth, outHeight, outSequence);
+        }
+        return false;
+    }
 
     bool CaptureScreenshot(const std::string& outputPath) override {
         spdlog::info("Capturing screenshot to: {}", outputPath);
@@ -404,7 +445,7 @@ private:
         bool success = false;
         if (m_settings.usbDeviceIndex >= 0) {
             auto usb = std::make_unique<SimpleUSBCapture>();
-            if (usb->Initialize(m_settings.usbDeviceIndex, device)) {
+            if (usb->Initialize(m_settings.usbDeviceIndex, device, m_settings.usbModeIndex)) {
                 if (usb->Start(20)) {
                     USBFrame frame;
                     USBFrame lastValidFrame = {};
@@ -855,25 +896,49 @@ private:
             CleanupOnFailure(); return false;
         }
 
+        if (settings.captureAudio) {
+            m_audioCapture = std::make_unique<AudioCapture>();
+            if (!m_audioCapture->Initialize(settings.audioSampleRate, settings.audioBitDepth, AudioSourceType::SystemLoopback, -1)) {
+                m_audioCapture.reset();
+            }
+        }
+        if (settings.captureMicrophone) {
+            m_micCapture = std::make_unique<AudioCapture>();
+            if (!m_micCapture->Initialize(settings.audioSampleRate, settings.audioBitDepth, AudioSourceType::Microphone, settings.micDeviceIndex)) {
+                m_micCapture.reset();
+            }
+        }
+
         m_diskWriter = std::make_unique<DiskWriter>();
-        if (!m_diskWriter->Initialize(m_settings, m_encoder->GetExtradata(), m_encoder->GetSoftwarePixelFormat(), m_encoder->GetCodecId())) {
+        if (!m_diskWriter->Initialize(
+                m_settings, m_encoder->GetExtradata(), m_encoder->GetSoftwarePixelFormat(),
+                m_encoder->GetCodecId(), m_encoder->GetColorRange(),
+                m_audioCapture != nullptr, m_micCapture != nullptr)) {
             CleanupOnFailure(); return false;
         }
 
-        if (settings.captureAudio) {
-            m_audioCapture = std::make_unique<AudioCapture>();
-            if (m_audioCapture->Initialize(settings.audioSampleRate, settings.audioBitDepth)) {
-                m_diskWriter->SetAudioFormat(
-                    m_audioCapture->GetSampleRate(),
-                    m_audioCapture->GetChannels(),
-                    m_audioCapture->GetBitDepth(),
-                    m_audioCapture->IsFloat()
-                );
-                if (!m_audioCapture->StartCapture()) {
-                    m_audioCapture.reset();
-                }
-            } else {
+        if (m_audioCapture) {
+            m_diskWriter->SetAudioFormat(
+                m_audioCapture->GetSampleRate(),
+                m_audioCapture->GetChannels(),
+                m_audioCapture->GetBitDepth(),
+                m_audioCapture->IsFloat(),
+                0
+            );
+            if (!m_audioCapture->StartCapture()) {
                 m_audioCapture.reset();
+            }
+        }
+        if (m_micCapture) {
+            m_diskWriter->SetAudioFormat(
+                m_micCapture->GetSampleRate(),
+                m_micCapture->GetChannels(),
+                m_micCapture->GetBitDepth(),
+                m_micCapture->IsFloat(),
+                1
+            );
+            if (!m_micCapture->StartCapture()) {
+                m_micCapture.reset();
             }
         }
 
@@ -885,6 +950,9 @@ private:
         m_syncThread = std::thread(&RecordingPipeline::SyncLoop, this);
         if (m_audioCapture) {
             m_audioThread = std::thread(&RecordingPipeline::AudioLoop, this);
+        }
+        if (m_micCapture) {
+            m_micThread = std::thread(&RecordingPipeline::MicAudioLoop, this);
         }
 
         if (!m_cameraCapture->Start()) { CleanupOnFailure(); return false; }
@@ -914,30 +982,28 @@ private:
         }
 
         m_usbCapture = std::make_unique<SimpleUSBCapture>();
-        if (!m_usbCapture->Initialize(settings.usbDeviceIndex, m_sharedD3D11Device)) {
-            spdlog::error("Failed to initialize USB capture");
+        if (!m_usbCapture->Initialize(settings.usbDeviceIndex, m_sharedD3D11Device, settings.usbModeIndex)) {
+            spdlog::error("Failed to initialize USB3 capture");
+            if (m_errorCallback) m_errorCallback("USB3 capture failed to open (check if another app is using the device)");
             CleanupOnFailure();
             return false;
         }
+        m_usbCapture->SetPreviewCaptureEnabled(m_previewEnabled.load());
 
         m_settings.width = m_usbCapture->GetWidth();
         m_settings.height = m_usbCapture->GetHeight();
+        m_settings.fps = (m_usbCapture->GetFPS() > 0) ? m_usbCapture->GetFPS() : 60;
         // Region coordinates are desktop-space; they must never crop a USB capture frame
         m_settings.captureRegion = false;
-        spdlog::info("USB Capture Resolution: {}x{}", m_settings.width, m_settings.height);
+        spdlog::info("USB3 Capture Configured: {}x{} @ {} FPS [{}]",
+            m_settings.width, m_settings.height, m_settings.fps, m_usbCapture->GetFormatName());
 
         m_captureD3D11Device = m_sharedD3D11Device;
         m_captureD3D11Context = m_sharedD3D11Context;
 
-        // Initialize USB Audio
+        // Initialize USB Audio WITHOUT calling SimpleUSBCapture::EnumerateDevices() (which would re-activate & shutdown the open UVC source!)
         if (settings.captureAudio) {
-            auto usbVideoDevices = SimpleUSBCapture::EnumerateDevices();
-            std::string videoDeviceName;
-
-            if (settings.usbDeviceIndex >= 0 && settings.usbDeviceIndex < (int)usbVideoDevices.size()) {
-                videoDeviceName = usbVideoDevices[settings.usbDeviceIndex].name;
-            }
-
+            const std::string& videoDeviceName = m_usbCapture->GetDeviceName();
             int audioDeviceIndex = USBAudioCapture::FindMatchingAudioDevice(videoDeviceName);
 
             if (audioDeviceIndex >= 0) {
@@ -949,6 +1015,13 @@ private:
             }
         }
 
+        if (settings.captureMicrophone) {
+            m_micCapture = std::make_unique<AudioCapture>();
+            if (!m_micCapture->Initialize(settings.audioSampleRate, settings.audioBitDepth, AudioSourceType::Microphone, settings.micDeviceIndex)) {
+                m_micCapture.reset();
+            }
+        }
+
         m_encoder = std::make_unique<HardwareEncoder>();
         if (!m_encoder->Initialize(m_gpuInfo, m_settings, m_sharedD3D11Device, m_sharedD3D11Context)) {
             spdlog::error("Failed to initialize hardware encoder");
@@ -957,7 +1030,10 @@ private:
         }
 
         m_diskWriter = std::make_unique<DiskWriter>();
-        if (!m_diskWriter->Initialize(m_settings, m_encoder->GetExtradata(), m_encoder->GetSoftwarePixelFormat(), m_encoder->GetCodecId())) {
+        if (!m_diskWriter->Initialize(
+                m_settings, m_encoder->GetExtradata(), m_encoder->GetSoftwarePixelFormat(),
+                m_encoder->GetCodecId(), m_encoder->GetColorRange(),
+                m_usbAudioCapture != nullptr, m_micCapture != nullptr)) {
             spdlog::error("Failed to initialize disk writer");
             CleanupOnFailure();
             return false;
@@ -968,8 +1044,21 @@ private:
                 m_usbAudioCapture->GetSampleRate(),
                 m_usbAudioCapture->GetChannels(),
                 m_usbAudioCapture->GetBitDepth(),
-                m_usbAudioCapture->GetBitDepth() == 32
+                m_usbAudioCapture->GetBitDepth() == 32,
+                0
             );
+        }
+        if (m_micCapture) {
+            m_diskWriter->SetAudioFormat(
+                m_micCapture->GetSampleRate(),
+                m_micCapture->GetChannels(),
+                m_micCapture->GetBitDepth(),
+                m_micCapture->IsFloat(),
+                1
+            );
+            if (!m_micCapture->StartCapture()) {
+                m_micCapture.reset();
+            }
         }
 
         if (!m_diskWriter->StartWriter()) {
@@ -978,6 +1067,19 @@ private:
             return false;
         }
 
+        // === CALCULATE SAFE VRAM-AWARE GPU RING BUFFER SIZE ===
+        uint32_t maxSafeUsbFrames = (m_gpuInfo.dedicatedVideoMemory >= 2ULL * 1024 * 1024 * 1024) ? 48u : 20u;
+        uint32_t ringBufferSize = std::clamp(settings.ringBufferSize, 16u, maxSafeUsbFrames);
+
+        // Start USB capture BEFORE launching consumer threads so frames arrive immediately
+        if (!m_usbCapture->Start(ringBufferSize)) {
+            spdlog::error("Failed to start USB3 capture");
+            if (m_errorCallback) m_errorCallback("Failed to start USB3 video stream");
+            CleanupOnFailure();
+            return false;
+        }
+
+        m_recordingStartTime.store(GetCurrentTimestampUs());
         m_recording = true;
 
         m_processThread = std::thread(&RecordingPipeline::ProcessLoop, this);
@@ -985,7 +1087,6 @@ private:
 
         m_syncThread = std::thread(&RecordingPipeline::SyncLoop, this);
 
-        // FIX: Use separate m_usbAudioThread for USB audio
         if (m_usbAudioCapture) {
             if (m_usbAudioCapture->Start(128)) {
                 m_usbAudioThread = std::thread(&RecordingPipeline::USBAudioLoop, this);
@@ -995,32 +1096,15 @@ private:
                 m_usbAudioCapture.reset();
             }
         }
-
-        // === CALCULATE RING BUFFER SIZE FROM RAM SETTING ===
-        // USB is typically 1920x1080 BGRA = 8.3 MB per frame
-        uint64_t frameSize = static_cast<uint64_t>(m_settings.width) * m_settings.height * 4;
-        uint32_t ringBufferSize = 64;
-
-        if (settings.ramBufferSize > 0 && frameSize > 0) {
-            uint64_t framesFromRam = settings.ramBufferSize / frameSize;
-            ringBufferSize = static_cast<uint32_t>(framesFromRam);
-            ringBufferSize = std::max(ringBufferSize, 32u);
-
-            spdlog::info("USB RAM Buffer: {:.1f} GB = {} frames",
-                settings.ramBufferSize / (1024.0 * 1024.0 * 1024.0), ringBufferSize);
-        }
-        else {
-            ringBufferSize = std::max(settings.ringBufferSize, 64u);
+        if (m_micCapture) {
+            m_micThread = std::thread(&RecordingPipeline::MicAudioLoop, this);
         }
 
-        if (!m_usbCapture->Start(ringBufferSize)) {
-            spdlog::error("Failed to start USB capture");
-            CleanupOnFailure();
-            return false;
-        }
-
-        spdlog::info("USB Recording started successfully");
-        if (m_statusCallback) m_statusCallback("USB Recording started");
+        std::string usbStartMsg = "USB3 Recording (" + std::to_string(m_settings.width) + "x" +
+            std::to_string(m_settings.height) + "@" + std::to_string(m_settings.fps) + " " +
+            m_usbCapture->GetFormatName() + " + " + m_encoder->GetEncoderName() + ")";
+        spdlog::info("{}", usbStartMsg);
+        if (m_statusCallback) m_statusCallback(usbStartMsg);
         return true;
     }
 
@@ -1090,8 +1174,11 @@ private:
             m_settings.regionHeight = activeSettings.regionHeight;
 
             if (displayInfo.refreshRate > 0) {
-                spdlog::info("Display refresh rate: {}Hz, Recording at: {} FPS",
-                    displayInfo.refreshRate, m_settings.fps);
+                if (m_settings.matchDisplayRefreshRate) {
+                    m_settings.fps = displayInfo.refreshRate;
+                }
+                spdlog::info("Display refresh rate: {}Hz, Recording at: {} FPS (CFR: {})",
+                    displayInfo.refreshRate, m_settings.fps, m_settings.constantFrameRate ? "ON" : "OFF");
 
                 if (m_settings.fps > displayInfo.refreshRate && displayInfo.refreshRate > 0) {
                     spdlog::warn("Limiting FPS from {} to {} (display refresh rate)",
@@ -1159,8 +1246,27 @@ private:
             return false;
         }
 
+        // Initialize 48 kHz locked System Loopback & Microphone BEFORE DiskWriter so track count matches active devices
+        if (settings.captureAudio) {
+            m_audioCapture = std::make_unique<AudioCapture>();
+            if (!m_audioCapture->Initialize(settings.audioSampleRate, settings.audioBitDepth, AudioSourceType::SystemLoopback, -1)) {
+                spdlog::warn("System loopback audio init failed (continuing without system audio)");
+                m_audioCapture.reset();
+            }
+        }
+        if (settings.captureMicrophone) {
+            m_micCapture = std::make_unique<AudioCapture>();
+            if (!m_micCapture->Initialize(settings.audioSampleRate, settings.audioBitDepth, AudioSourceType::Microphone, settings.micDeviceIndex)) {
+                spdlog::warn("Microphone audio init failed (continuing without microphone)");
+                m_micCapture.reset();
+            }
+        }
+
         m_diskWriter = std::make_unique<DiskWriter>();
-        if (!m_diskWriter->Initialize(m_settings, m_encoder->GetExtradata(), m_encoder->GetSoftwarePixelFormat(), m_encoder->GetCodecId())) {
+        if (!m_diskWriter->Initialize(
+                m_settings, m_encoder->GetExtradata(), m_encoder->GetSoftwarePixelFormat(),
+                m_encoder->GetCodecId(), m_encoder->GetColorRange(),
+                m_audioCapture != nullptr, m_micCapture != nullptr)) {
             spdlog::error("Failed to initialize disk writer");
             if (m_errorCallback) m_errorCallback("Failed to open output file for writing (check folder permissions)");
             CleanupOnFailure();
@@ -1179,24 +1285,30 @@ private:
             }
         }
 
-        if (settings.captureAudio) {
-            m_audioCapture = std::make_unique<AudioCapture>();
-            if (m_audioCapture->Initialize(settings.audioSampleRate, settings.audioBitDepth)) {
-                m_diskWriter->SetAudioFormat(
-                    m_audioCapture->GetSampleRate(),
-                    m_audioCapture->GetChannels(),
-                    m_audioCapture->GetBitDepth(),
-                    m_audioCapture->IsFloat()
-                );
-
-                if (!m_audioCapture->StartCapture()) {
-                    spdlog::warn("Audio capture start failed");
-                    m_audioCapture.reset();
-                }
-            }
-            else {
-                spdlog::warn("Audio capture init failed (continuing with video-only capture)");
+        if (m_audioCapture) {
+            m_diskWriter->SetAudioFormat(
+                m_audioCapture->GetSampleRate(),
+                m_audioCapture->GetChannels(),
+                m_audioCapture->GetBitDepth(),
+                m_audioCapture->IsFloat(),
+                0
+            );
+            if (!m_audioCapture->StartCapture()) {
+                spdlog::warn("System audio capture start failed");
                 m_audioCapture.reset();
+            }
+        }
+        if (m_micCapture) {
+            m_diskWriter->SetAudioFormat(
+                m_micCapture->GetSampleRate(),
+                m_micCapture->GetChannels(),
+                m_micCapture->GetBitDepth(),
+                m_micCapture->IsFloat(),
+                1
+            );
+            if (!m_micCapture->StartCapture()) {
+                spdlog::warn("Microphone capture start failed");
+                m_micCapture.reset();
             }
         }
 
@@ -1213,6 +1325,7 @@ private:
         }
 
         m_frameCapture->SetShowCursor(settings.showMouseCursor);
+        m_frameCapture->SetConstantFrameRate(m_settings.constantFrameRate);
 
         // Start and verify screen capture backend BEFORE launching processing/writer threads
         if (!m_frameCapture->StartCapture(ringBufferSize, m_settings.fps)) {
@@ -1240,6 +1353,9 @@ private:
         if (m_audioCapture) {
             m_audioThread = std::thread(&RecordingPipeline::AudioLoop, this);
         }
+        if (m_micCapture) {
+            m_micThread = std::thread(&RecordingPipeline::MicAudioLoop, this);
+        }
 
         std::string startMsg = "Recording (" + m_frameCapture->GetActiveBackendName() + " + " + m_encoder->GetEncoderName() + ")";
         spdlog::info("Display Recording started successfully: {}", startMsg);
@@ -1250,10 +1366,12 @@ private:
     void CleanupOnFailure() {
         m_recording = false;
         if (m_audioCapture) m_audioCapture->StopCapture();
+        if (m_micCapture) m_micCapture->StopCapture();
         if (m_usbAudioCapture) m_usbAudioCapture->Stop();
         if (m_processThread.joinable()) m_processThread.join();
         if (m_syncThread.joinable()) m_syncThread.join();
         if (m_audioThread.joinable()) m_audioThread.join();
+        if (m_micThread.joinable()) m_micThread.join();
         if (m_usbAudioThread.joinable()) m_usbAudioThread.join();
         if (m_frameCapture) m_frameCapture->StopCapture();
         if (m_usbCapture) m_usbCapture->Stop();
@@ -1507,9 +1625,10 @@ private:
             if (m_encoder->EncodeFrame(frame, encodedPackets)) {
                 firstFrameSent = true;
 
-                // Ensure DiskWriter stream codec ID and extradata match the active encoder before header is written
+                // Ensure DiskWriter stream codec ID, color range, and extradata match the active encoder before header is written
                 if (!encodedPackets.empty() && m_diskWriter && !m_diskWriter->IsHeaderWritten()) {
                     m_diskWriter->UpdateVideoCodecId(m_encoder->GetCodecId());
+                    m_diskWriter->UpdateVideoColorRange(m_encoder->GetColorRange());
                     auto extradata = m_encoder->GetExtradata();
                     if (!extradata.empty()) {
                         m_diskWriter->UpdateVideoExtradata(extradata);
@@ -1544,16 +1663,27 @@ private:
     }
 
     void AudioLoop() {
-        spdlog::info("Audio loop started");
+        spdlog::info("System audio loop started");
         AudioPacket packet;
 
         while (m_recording) {
             if (m_audioCapture && m_diskWriter && m_audioCapture->GetNextPacket(packet, 50)) {
-                // USE RAW CAPTURE TIMESTAMP
-                m_diskWriter->QueueAudioData(packet.data.data(), packet.data.size(), packet.timestamp);
+                m_diskWriter->QueueAudioData(packet.data.data(), packet.data.size(), packet.timestamp, 0);
             }
         }
-        spdlog::info("Audio loop exiting");
+        spdlog::info("System audio loop exiting");
+    }
+
+    void MicAudioLoop() {
+        spdlog::info("Microphone audio loop started");
+        AudioPacket packet;
+
+        while (m_recording) {
+            if (m_micCapture && m_diskWriter && m_micCapture->GetNextPacket(packet, 50)) {
+                m_diskWriter->QueueAudioData(packet.data.data(), packet.data.size(), packet.timestamp, 1);
+            }
+        }
+        spdlog::info("Microphone audio loop exiting");
     }
 
     void USBAudioLoop() {
@@ -1562,8 +1692,7 @@ private:
 
         while (m_recording) {
             if (m_usbAudioCapture && m_diskWriter && m_usbAudioCapture->GetNextPacket(packet, 50)) {
-                // USE RAW CAPTURE TIMESTAMP
-                m_diskWriter->QueueAudioData(packet.data.data(), packet.data.size(), packet.timestamp);
+                m_diskWriter->QueueAudioData(packet.data.data(), packet.data.size(), packet.timestamp, 0);
             }
         }
         spdlog::info("USB audio loop exiting");
@@ -1591,6 +1720,7 @@ private:
     std::unique_ptr<CameraCapture> m_cameraCapture;
     std::unique_ptr<USBAudioCapture> m_usbAudioCapture;
     std::unique_ptr<AudioCapture> m_audioCapture;
+    std::unique_ptr<AudioCapture> m_micCapture;
     std::unique_ptr<HardwareEncoder> m_encoder;
     std::unique_ptr<DiskWriter> m_diskWriter;
     std::unique_ptr<MouseCapture> m_mouseCapture;  // Mouse cursor capture
@@ -1608,6 +1738,7 @@ private:
     uint64_t m_systemMemory;
 
     std::atomic<bool> m_recording;
+    std::atomic<bool> m_previewEnabled{ false };
     std::atomic<uint32_t> m_droppedFrames;
     std::atomic<uint64_t> m_cameraFrameCount{ 0 };
     bool m_isSameAdapter;
@@ -1629,7 +1760,9 @@ private:
     std::thread m_processThread;
     std::thread m_syncThread;
     std::thread m_audioThread;
+    std::thread m_micThread;
     std::thread m_usbAudioThread;  // FIX: Separate thread for USB audio
+    std::string m_lastRemuxedMp4Path;
 
     std::function<void(const std::string&)> m_statusCallback;
     std::function<void(const std::string&)> m_errorCallback;

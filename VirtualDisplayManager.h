@@ -19,6 +19,10 @@ struct DisplayInfo {
     uint32_t dpiX = 96;
     uint32_t dpiY = 96;
     float dpiScale = 1.0f;
+    bool isIntegerDpiScale = true;
+    bool isHdrActive = false;
+    float sdrWhiteNits = 80.0f;
+    float sdrWhiteScale = 1.0f; // scRGB linear multiplier for SDR reference white (1.0 = 80 nits)
 };
 
 class VirtualDisplayManager {
@@ -36,7 +40,7 @@ public:
 
         spdlog::info("Found {} display(s)", m_availableDisplays.size());
         for (size_t i = 0; i < m_availableDisplays.size(); i++) {
-            spdlog::info("  Display {}: {} ({}x{}@{}Hz, Pos: {},{}, DPI: {}% [{}x{}])",
+            spdlog::info("  Display {}: {} ({}x{}@{}Hz, Pos: {},{}, DPI: {}% [{}x{}], HDR: {}, SDRWhite: {:.0f} nits)",
                 i,
                 m_availableDisplays[i].deviceName,
                 m_availableDisplays[i].width,
@@ -46,7 +50,9 @@ public:
                 m_availableDisplays[i].positionY,
                 static_cast<int>(m_availableDisplays[i].dpiScale * 100.0f + 0.5f),
                 m_availableDisplays[i].dpiX,
-                m_availableDisplays[i].dpiY);
+                m_availableDisplays[i].dpiY,
+                m_availableDisplays[i].isHdrActive ? "ON" : "OFF",
+                m_availableDisplays[i].sdrWhiteNits);
         }
 
         return true;
@@ -252,14 +258,16 @@ private:
         info.isAttachedToDesktop = true;
         POINT pt = { 0, 0 };
         info.hMonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-        QueryMonitorDPI(info.hMonitor, info.dpiX, info.dpiY, info.dpiScale);
+        QueryMonitorDPI(info.hMonitor, info.dpiX, info.dpiY, info.dpiScale, info.isIntegerDpiScale);
+        QueryMonitorColorCalibration(info);
         return info;
     }
 
-    static void QueryMonitorDPI(HMONITOR hMon, uint32_t& outDpiX, uint32_t& outDpiY, float& outScale) {
+    static void QueryMonitorDPI(HMONITOR hMon, uint32_t& outDpiX, uint32_t& outDpiY, float& outScale, bool& outIsInteger) {
         outDpiX = 96;
         outDpiY = 96;
         outScale = 1.0f;
+        outIsInteger = true;
         if (!hMon) return;
 
         // Dynamically resolve GetDpiForMonitor from Shcore.dll for maximum Windows version compatibility
@@ -275,6 +283,7 @@ private:
                 outDpiX = dx;
                 outDpiY = dy;
                 outScale = static_cast<float>(dx) / 96.0f;
+                outIsInteger = (dx % 96 == 0);
                 return;
             }
         }
@@ -288,7 +297,62 @@ private:
                 outDpiX = static_cast<uint32_t>(logX);
                 outDpiY = static_cast<uint32_t>(logY > 0 ? logY : logX);
                 outScale = static_cast<float>(outDpiX) / 96.0f;
+                outIsInteger = (outDpiX % 96 == 0);
             }
+        }
+    }
+
+    static void QueryMonitorColorCalibration(DisplayInfo& info) {
+        info.sdrWhiteNits = 80.0f;
+        info.sdrWhiteScale = 1.0f;
+        if (info.displayName.empty()) return;
+
+        UINT32 pathCount = 0, modeCount = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0) {
+            return;
+        }
+
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) {
+            return;
+        }
+
+        for (UINT32 i = 0; i < pathCount; ++i) {
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName = {};
+            srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            srcName.header.size = sizeof(srcName);
+            srcName.header.adapterId = paths[i].sourceInfo.adapterId;
+            srcName.header.id = paths[i].sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&srcName.header) != ERROR_SUCCESS) {
+                continue;
+            }
+            if (wcscmp(srcName.viewGdiDeviceName, info.displayName.c_str()) != 0) {
+                continue;
+            }
+
+            DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO advColor = {};
+            advColor.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+            advColor.header.size = sizeof(advColor);
+            advColor.header.adapterId = paths[i].targetInfo.adapterId;
+            advColor.header.id = paths[i].targetInfo.id;
+            if (DisplayConfigGetDeviceInfo(&advColor.header) == ERROR_SUCCESS) {
+                if (advColor.advancedColorEnabled) {
+                    info.isHdrActive = true;
+                }
+            }
+
+            DISPLAYCONFIG_SDR_WHITE_LEVEL sdrWhite = {};
+            sdrWhite.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+            sdrWhite.header.size = sizeof(sdrWhite);
+            sdrWhite.header.adapterId = paths[i].targetInfo.adapterId;
+            sdrWhite.header.id = paths[i].targetInfo.id;
+            if (DisplayConfigGetDeviceInfo(&sdrWhite.header) == ERROR_SUCCESS && sdrWhite.SDRWhiteLevel > 0) {
+                // SDRWhiteLevel is in units where 1000 == 80 nits (1.0x scRGB reference white)
+                info.sdrWhiteScale = std::clamp(static_cast<float>(sdrWhite.SDRWhiteLevel) / 1000.0f, 0.5f, 6.0f);
+                info.sdrWhiteNits = info.sdrWhiteScale * 80.0f;
+            }
+            break;
         }
     }
 
@@ -317,6 +381,16 @@ private:
                             info.height = static_cast<uint32_t>(std::max(0L, bounds.bottom - bounds.top));
                             info.positionX = bounds.left;
                             info.positionY = bounds.top;
+                        }
+                        ComPtr<IDXGIOutput6> output6;
+                        if (SUCCEEDED(output.As(&output6)) && output6) {
+                            DXGI_OUTPUT_DESC1 desc1 = {};
+                            if (SUCCEEDED(output6->GetDesc1(&desc1))) {
+                                if (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+                                    desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+                                    info.isHdrActive = true;
+                                }
+                            }
                         }
                         return;
                     }
@@ -376,7 +450,8 @@ private:
             }
 
             PopulateDXGIInfo(info);
-            QueryMonitorDPI(info.hMonitor, info.dpiX, info.dpiY, info.dpiScale);
+            QueryMonitorDPI(info.hMonitor, info.dpiX, info.dpiY, info.dpiScale, info.isIntegerDpiScale);
+            QueryMonitorColorCalibration(info);
 
             if (info.width > 0 && info.height > 0) {
                 m_availableDisplays.push_back(info);
@@ -442,7 +517,8 @@ private:
                     info.adapterLuid = adapterDesc.AdapterLuid;
                     info.isPrimary = (bounds.left == 0 && bounds.top == 0);
                     info.refreshRate = 60;
-                    QueryMonitorDPI(info.hMonitor, info.dpiX, info.dpiY, info.dpiScale);
+                    QueryMonitorDPI(info.hMonitor, info.dpiX, info.dpiY, info.dpiScale, info.isIntegerDpiScale);
+                    QueryMonitorColorCalibration(info);
 
                     if (info.width > 0 && info.height > 0) {
                         m_availableDisplays.push_back(info);
